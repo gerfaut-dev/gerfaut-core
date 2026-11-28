@@ -40,6 +40,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -206,6 +207,72 @@ pub struct TorStatus {
     pub system_socks_owner: Option<LoopbackOwner>,
 }
 
+/// Whether the app's connections go through Tor at this instant, for an
+/// indicator. Read from the transport, never from the settings alone: a
+/// setting says what was asked for, not what happens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TorActivity {
+    /// Nothing the app reaches needs Tor: connections go out directly.
+    Off,
+    /// Tor is needed, and nothing has tried it yet under these settings.
+    Standby,
+    /// Tor is being reached: the built-in client bootstrapping, with
+    /// arti's estimate, or a route being resolved.
+    Connecting { percent: Option<u8> },
+    /// The last route was reached and still holds: the built-in client
+    /// is up, or the system proxy answers right now.
+    On { via: TorVia },
+    /// The last attempt to reach Tor failed, and why.
+    Failed { error: String },
+}
+
+/// How the last attempt to reach Tor ended, under the settings it was
+/// made with: an outcome under other settings says nothing of these.
+#[derive(Debug, Clone)]
+struct Outcome {
+    settings: TorSettings,
+    result: Result<TorVia, String>,
+}
+
+static LAST_OUTCOME: Mutex<Option<Outcome>> = Mutex::new(None);
+
+/// How many resolutions are under way in this process.
+static RESOLVING: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts a resolution for as long as it lives, a cancelled one too.
+struct Resolving;
+
+impl Resolving {
+    fn start() -> Self {
+        RESOLVING.fetch_add(1, Ordering::SeqCst);
+        Resolving
+    }
+}
+
+impl Drop for Resolving {
+    fn drop(&mut self) {
+        RESOLVING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn note_outcome(settings: &TorSettings, result: Result<TorVia, String>) {
+    if let Ok(mut last) = LAST_OUTCOME.lock() {
+        *last = Some(Outcome {
+            settings: settings.clone(),
+            result,
+        });
+    }
+}
+
+/// The words of a Tor failure, without the prefix of the error type.
+fn failure_words(error: &CoreError) -> String {
+    match error {
+        CoreError::Tor(words) => words.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// The last route taken, for the settings screen to name. Process-wide,
 /// like the embedded client.
 static LAST_ROUTE: Mutex<Option<TorRoute>> = Mutex::new(None);
@@ -306,6 +373,7 @@ pub async fn resolve(settings: &TorSettings, data_dir: &Path) -> CoreResult<TorR
         let _ = data_dir;
         None::<NoEmbedded>
     };
+    let _resolving = Resolving::start();
     let route = resolve_with(
         settings,
         TRUST_LOOPBACK_SOCKS,
@@ -314,7 +382,12 @@ pub async fn resolve(settings: &TorSettings, data_dir: &Path) -> CoreResult<TorR
         |seen| note_system_owner(settings.system_socks(), seen),
         embedded,
     )
-    .await?;
+    .await;
+    note_outcome(
+        settings,
+        route.as_ref().map(|route| route.via).map_err(failure_words),
+    );
+    let route = route?;
     if let Ok(mut last) = LAST_ROUTE.lock() {
         *last = Some(route.clone());
     }
@@ -344,6 +417,10 @@ pub async fn resolve_running(settings: &TorSettings) -> CoreResult<TorRoute> {
         embedded,
     )
     .await?;
+    // Only a success is an outcome: this starts nothing, so a built-in
+    // client not running yet is no failure of Tor, and a system proxy
+    // gone silent is seen by the indicator's own probe.
+    note_outcome(settings, Ok(route.via));
     if let Ok(mut last) = LAST_ROUTE.lock() {
         *last = Some(route.clone());
     }
@@ -533,6 +610,84 @@ fn status_with(settings: &TorSettings, embedded: EmbeddedTor) -> TorStatus {
         embedded_available: EMBEDDED_AVAILABLE,
         system_socks_trusted: TRUST_LOOPBACK_SOCKS,
         system_socks_owner: system_socks_owner(settings.system_socks()),
+    }
+}
+
+/// Whether connections go through Tor now. `needed` says whether what
+/// the app reaches needs Tor at all. Starts nothing; probes the system
+/// proxy, once, only when the last route went through it.
+pub async fn activity(settings: &TorSettings, needed: bool) -> TorActivity {
+    let last = LAST_OUTCOME.lock().ok().and_then(|last| last.clone());
+    let outcome = outcome_under(last, settings);
+    activity_with(
+        settings,
+        needed,
+        embedded_tor(),
+        RESOLVING.load(Ordering::SeqCst) > 0,
+        outcome,
+        probe,
+    )
+    .await
+}
+
+/// The last outcome, if it was reached under `settings`.
+fn outcome_under(last: Option<Outcome>, settings: &TorSettings) -> Option<Result<TorVia, String>> {
+    last.filter(|last| &last.settings == settings)
+        .map(|last| last.result)
+}
+
+/// The rule on its own: what the built-in client is doing, whether a
+/// resolution is under way, how the last one under these settings
+/// ended, and `probe`, which says whether a proxy answers at an address.
+async fn activity_with(
+    settings: &TorSettings,
+    needed: bool,
+    embedded: EmbeddedTor,
+    resolving: bool,
+    outcome: Option<Result<TorVia, String>>,
+    probe: impl AsyncFnOnce(&str) -> bool,
+) -> TorActivity {
+    if !needed {
+        return TorActivity::Off;
+    }
+    // System Tor never starts the built-in client: one still starting
+    // from before a change of mode carries nothing of these settings.
+    if settings.mode != TorMode::System
+        && let EmbeddedTor::Starting { percent } = embedded
+    {
+        return TorActivity::Connecting {
+            percent: Some(percent),
+        };
+    }
+    let system = settings.system_socks();
+    // A route that holds stays on while the next sync resolves it again.
+    let lost = match outcome {
+        Some(Ok(TorVia::Embedded)) => match embedded {
+            EmbeddedTor::Ready => {
+                return TorActivity::On {
+                    via: TorVia::Embedded,
+                };
+            }
+            EmbeddedTor::Failed { error } => Some(error),
+            EmbeddedTor::Idle | EmbeddedTor::Starting { .. } => None,
+        },
+        Some(Ok(TorVia::System)) => {
+            if probe(system).await {
+                return TorActivity::On {
+                    via: TorVia::System,
+                };
+            }
+            Some(format!("no Tor proxy answers at {system}"))
+        }
+        Some(Err(error)) => Some(error),
+        None => None,
+    };
+    if resolving {
+        return TorActivity::Connecting { percent: None };
+    }
+    match lost {
+        Some(error) => TorActivity::Failed { error },
+        None => TorActivity::Standby,
     }
 }
 
@@ -1378,6 +1533,192 @@ mod tests {
         let detail = no_route("http://abc.onion/api");
         assert!(detail.starts_with("tor: "), "{detail}");
         assert!(detail.contains("abc.onion"), "{detail}");
+    }
+
+    /// The indicator, one case per line: needed or not, what the built-in
+    /// client does, a resolution under way, the last outcome, and whether
+    /// the system proxy answers now.
+    #[tokio::test]
+    async fn the_indicator_follows_the_transport_not_the_settings() {
+        use TorActivity::*;
+        let auto = settings(TorMode::Auto, None);
+        let system = settings(TorMode::System, Some("127.0.0.1:9150"));
+        let embedded_ok = Some(Ok(TorVia::Embedded));
+        let system_ok = Some(Ok(TorVia::System));
+        let refused = Some(Err("could not reach the Tor network".to_owned()));
+        let starting = EmbeddedTor::Starting { percent: 40 };
+        let failed = EmbeddedTor::Failed {
+            error: "Tor did not reach the network within 90 seconds".to_owned(),
+        };
+        let answers = async |_: &str| true;
+        let silent = async |_: &str| false;
+        let cases: Vec<(&str, TorActivity, TorActivity)> = vec![
+            (
+                "a clearnet backend is off, whatever runs",
+                activity_with(
+                    &auto,
+                    false,
+                    EmbeddedTor::Ready,
+                    true,
+                    embedded_ok.clone(),
+                    answers,
+                )
+                .await,
+                Off,
+            ),
+            (
+                "needed, never tried",
+                activity_with(&auto, true, EmbeddedTor::Idle, false, None, answers).await,
+                Standby,
+            ),
+            (
+                "the built-in client bootstrapping",
+                activity_with(&auto, true, starting.clone(), true, None, answers).await,
+                Connecting { percent: Some(40) },
+            ),
+            (
+                "a resolution under way, nothing yet",
+                activity_with(&system, true, EmbeddedTor::Idle, true, None, answers).await,
+                Connecting { percent: None },
+            ),
+            (
+                "the built-in client up",
+                activity_with(
+                    &auto,
+                    true,
+                    EmbeddedTor::Ready,
+                    false,
+                    embedded_ok.clone(),
+                    silent,
+                )
+                .await,
+                On {
+                    via: TorVia::Embedded,
+                },
+            ),
+            (
+                "a route that holds stays on while a sync resolves it again",
+                activity_with(
+                    &auto,
+                    true,
+                    EmbeddedTor::Ready,
+                    true,
+                    embedded_ok.clone(),
+                    silent,
+                )
+                .await,
+                On {
+                    via: TorVia::Embedded,
+                },
+            ),
+            (
+                "the system proxy still answering",
+                activity_with(
+                    &system,
+                    true,
+                    EmbeddedTor::Idle,
+                    false,
+                    system_ok.clone(),
+                    answers,
+                )
+                .await,
+                On {
+                    via: TorVia::System,
+                },
+            ),
+            (
+                "the system proxy gone silent since",
+                activity_with(
+                    &system,
+                    true,
+                    EmbeddedTor::Idle,
+                    false,
+                    system_ok.clone(),
+                    silent,
+                )
+                .await,
+                Failed {
+                    error: "no Tor proxy answers at 127.0.0.1:9150".to_owned(),
+                },
+            ),
+            (
+                "the last attempt refused",
+                activity_with(
+                    &system,
+                    true,
+                    EmbeddedTor::Idle,
+                    false,
+                    refused.clone(),
+                    answers,
+                )
+                .await,
+                Failed {
+                    error: "could not reach the Tor network".to_owned(),
+                },
+            ),
+            (
+                "the built-in client failed after it was up",
+                activity_with(
+                    &auto,
+                    true,
+                    failed.clone(),
+                    false,
+                    embedded_ok.clone(),
+                    answers,
+                )
+                .await,
+                Failed {
+                    error: "Tor did not reach the network within 90 seconds".to_owned(),
+                },
+            ),
+            (
+                "a failure tried again",
+                activity_with(
+                    &system,
+                    true,
+                    EmbeddedTor::Idle,
+                    true,
+                    refused.clone(),
+                    answers,
+                )
+                .await,
+                Connecting { percent: None },
+            ),
+            (
+                "System Tor ignores a built-in client left starting",
+                activity_with(&system, true, starting, false, None, answers).await,
+                Standby,
+            ),
+        ];
+        for (case, got, want) in cases {
+            assert_eq!(got, want, "{case}");
+        }
+    }
+
+    /// The outcome kept speaks only for the settings it was reached
+    /// under: a change of mode or of proxy starts the indicator over.
+    #[test]
+    fn an_outcome_speaks_only_for_its_settings() {
+        let chosen = settings(TorMode::System, Some("127.0.0.1:9150"));
+        let last = Some(Outcome {
+            settings: chosen.clone(),
+            result: Ok(TorVia::System),
+        });
+        assert_eq!(
+            outcome_under(last.clone(), &chosen),
+            Some(Ok(TorVia::System))
+        );
+        assert_eq!(
+            outcome_under(
+                last.clone(),
+                &settings(TorMode::System, Some("127.0.0.1:9050"))
+            ),
+            None
+        );
+        assert_eq!(
+            outcome_under(last, &settings(TorMode::Embedded, Some("127.0.0.1:9150"))),
+            None
+        );
     }
 
     /// Live. Bootstraps the embedded client for real and reads the tip
