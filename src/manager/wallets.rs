@@ -1,6 +1,8 @@
 //! The wallets: adding, naming, ordering and removing them, and what
 //! the screens read of each one.
 
+use std::collections::HashMap;
+
 use bdk_wallet::bitcoin::address::NetworkUnchecked;
 use bdk_wallet::bitcoin::consensus::encode;
 use bdk_wallet::bitcoin::{Address, OutPoint, Transaction, Txid};
@@ -13,9 +15,12 @@ use crate::input::{ParsedInput, ParsedPayload};
 use crate::network::Network;
 use crate::now_secs;
 use crate::store::WalletRecord;
+use crate::wallet::AddressUtxo;
 use crate::wallet::meta::{WalletIcon, WalletKind, WalletMeta};
 use crate::wallet::policy::{self, PolicySnapshot};
-use crate::wallet::snapshot::{AddressEntry, AddressList, TxDetail, UtxoInfo, WalletSnapshot};
+use crate::wallet::snapshot::{
+    AddressEntry, AddressList, TotalBalance, TxDetail, UtxoInfo, WalletSnapshot,
+};
 use crate::wallet::views;
 
 use super::{
@@ -241,6 +246,73 @@ impl WalletManager {
                 })
             }
         }
+    }
+
+    /// What the wallets of `network` hold together, each coin counted
+    /// once however many of them watch it (see [`TotalBalance`]).
+    pub async fn total_balance(&self, network: Network) -> CoreResult<TotalBalance> {
+        let mut state = self.state.lock().await;
+        let records: Vec<(String, bool, Option<Vec<AddressUtxo>>)> = state
+            .payload
+            .wallets
+            .iter()
+            .filter(|record| record.meta.network == network)
+            .map(|record| {
+                let coins = match record.meta.kind {
+                    WalletKind::Descriptors { .. } => None,
+                    WalletKind::SingleAddress { .. } => Some(
+                        record
+                            .address_state
+                            .as_ref()
+                            .map(|watch| watch.utxos.clone())
+                            .unwrap_or_default(),
+                    ),
+                };
+                (
+                    record.meta.id.clone(),
+                    record.meta.last_sync.is_some(),
+                    coins,
+                )
+            })
+            .collect();
+        let mut coins: HashMap<(String, u32), u64> = HashMap::new();
+        let mut unsynced = 0u32;
+        for (id, synced, address_coins) in &records {
+            if !synced {
+                unsynced += 1;
+                continue;
+            }
+            // A coin both kinds hold keeps the engine's value, whatever the
+            // order of the wallets: the engine read it from a transaction,
+            // a watched address takes the server's word for it.
+            match address_coins {
+                Some(address_coins) => {
+                    for coin in address_coins {
+                        coins
+                            .entry((coin.txid.clone(), coin.vout))
+                            .or_insert(coin.value_sats);
+                    }
+                }
+                None => {
+                    for output in ensure_engine(&mut state, id)?.list_unspent() {
+                        coins.insert(
+                            (output.outpoint.txid.to_string(), output.outpoint.vout),
+                            output.txout.value.to_sat(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(TotalBalance {
+            network,
+            // An address's coins are the server's word: a sum past what
+            // any coin can hold stops at the ceiling, as a balance does.
+            total_sats: coins
+                .values()
+                .fold(0u64, |total, value| total.saturating_add(*value)),
+            wallets: u32::try_from(records.len()).unwrap_or(u32::MAX),
+            unsynced,
+        })
     }
 
     pub async fn tx_detail(&self, id: &str, txid: &str) -> CoreResult<TxDetail> {
