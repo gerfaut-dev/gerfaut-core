@@ -655,6 +655,14 @@ fn is_multisig(policy: &Semantic) -> bool {
     }
 }
 
+/// The shape of the policy of an external descriptor, without the rest
+/// of the analysis: what the diagnostics say of a wallet. `None` when
+/// the descriptor does not lift to a policy.
+pub(crate) fn policy_kind(external_descriptor: &str) -> Option<PolicyKind> {
+    let descriptor = parse_descriptor(external_descriptor).ok()?;
+    Some(kind_of(&lift(&descriptor).ok()?.normalized()))
+}
+
 /// The shape of a policy. A threshold that names one key twice, on two
 /// paths, is no plain multisig: "2 of 3" with Key A counted twice is
 /// Key A alone, plus anyone.

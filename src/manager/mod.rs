@@ -586,4 +586,4 @@ pub(crate) fn stored_tip(state: &mut ManagerState, id: &str) -> CoreResult<u32> 
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
