@@ -21,6 +21,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `Settings.retired_servers` names, by network, the public server a person chose that this build no longer offers, such as `{"mainnet": "frigate.2140.dev"}`. Syncs on that network still spread across the public servers until another is chosen, and the settings can now say so.
 - `retry_price` is the "Try again" of the settings: it asks the price source at once, unless the source asked for the wait itself with a rate limit.
 - `PriceTable.keep_secs` says how long the last quote stands in for the price while its source fails: 6 hours.
+- `total_balance` answers what the wallets of a network hold together, as a `TotalBalance`: `total_sats`, the number of `wallets` and how many are `unsynced`. Every unspent coin counts once, so a coin that two wallets watch (an address also watched on its own, an account imported twice) is not counted twice. A wallet that never synced adds nothing yet.
+- `tor_activity` says whether the connections of the active network go through Tor right now, as a `TorActivity`: `off` (its backend is reached directly), `standby` (Tor is needed and nothing has tried it yet), `connecting` (with the built-in client's `percent` while it starts), `on` (with the Tor it goes `via`), or `failed` (with the `error`). It reads the transport, not the settings: `on` holds only while the built-in client is up or the system proxy still answers, and an outcome reached under other Tor settings is not used. It starts nothing.
 
 ### Changed
 

@@ -573,6 +573,130 @@ async fn a_pinned_wallet_stays_pinned_and_travels_in_a_backup() {
     );
 }
 
+/// The total of a network: nothing without a wallet, nothing yet from a
+/// wallet never synced, the sum of the wallets' totals when no coin is
+/// shared, and a coin two wallets watch counted once. Another network's
+/// wallets stay out.
+#[tokio::test]
+async fn the_total_counts_each_coin_of_the_network_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let total =
+        async |manager: &WalletManager| manager.total_balance(Network::Signet).await.unwrap();
+    let empty = total(&manager).await;
+    assert_eq!((empty.total_sats, empty.wallets, empty.unsynced), (0, 0, 0));
+
+    let cold = manager
+        .add_wallet("Cold", &parse_input(MULTIPATH).unwrap(), Network::Signet)
+        .await
+        .unwrap();
+    let one = total(&manager).await;
+    assert_eq!((one.total_sats, one.wallets, one.unsynced), (0, 1, 1));
+
+    let synced = |at: u64| crate::wallet::meta::SyncStamp {
+        at,
+        tip_height: 10,
+        backend: "example.org".to_owned(),
+        server: None,
+    };
+    // A coin of the cold wallet's engine, paid to its first address.
+    let (first, paying) = {
+        let mut state = manager.state.lock().await;
+        let engine = ensure_engine(&mut state, &cold.id).unwrap();
+        let first = engine.reveal_next_address(bdk_wallet::KeychainKind::External);
+        let paying = crate::testkit::transaction(
+            &[crate::testkit::nowhere(1, 0)],
+            &[(first.script_pubkey().to_hex_string().as_str(), 50_000)],
+        );
+        engine.apply_unconfirmed_txs([(paying.clone(), 1_700_000_000)]);
+        find_record_mut(&mut state.payload, &cold.id)
+            .unwrap()
+            .meta
+            .last_sync = Some(synced(1));
+        (first.address.to_string(), paying.compute_txid().to_string())
+    };
+    let alone = total(&manager).await;
+    assert_eq!(
+        (alone.total_sats, alone.wallets, alone.unsynced),
+        (50_000, 1, 0)
+    );
+
+    // A watched address of its own coins, then the cold wallet's first
+    // address watched apart, holding the coin the cold wallet holds.
+    let watch = manager
+        .add_wallet("Watch", &parse_input(ADDRESS).unwrap(), Network::Signet)
+        .await
+        .unwrap();
+    let apart = manager
+        .add_wallet("Apart", &parse_input(&first).unwrap(), Network::Signet)
+        .await
+        .unwrap();
+    let coin = |txid: String, value_sats: u64| crate::wallet::AddressUtxo {
+        txid,
+        vout: 0,
+        value_sats,
+        height: None,
+        timestamp: None,
+    };
+    {
+        let mut state = manager.state.lock().await;
+        let record = find_record_mut(&mut state.payload, &watch.id).unwrap();
+        record.meta.last_sync = Some(synced(2));
+        record.address_state = Some(AddressWatchState {
+            utxos: vec![coin("aa".repeat(32), 1_000)],
+            ..Default::default()
+        });
+    }
+    let distinct = total(&manager).await;
+    assert_eq!(
+        (distinct.total_sats, distinct.wallets, distinct.unsynced),
+        (51_000, 3, 1),
+        "the wallet watched apart has not synced yet"
+    );
+    let mut sum = 0;
+    for id in [&cold.id, &watch.id] {
+        sum += manager.wallet_snapshot(id).await.unwrap().balance.total;
+    }
+    assert_eq!(distinct.total_sats, sum);
+
+    {
+        let mut state = manager.state.lock().await;
+        let record = find_record_mut(&mut state.payload, &apart.id).unwrap();
+        record.meta.last_sync = Some(synced(3));
+        record.address_state = Some(AddressWatchState {
+            utxos: vec![coin(paying, 50_000)],
+            ..Default::default()
+        });
+    }
+    let shared = total(&manager).await;
+    assert_eq!(
+        (shared.total_sats, shared.wallets, shared.unsynced),
+        (51_000, 3, 0)
+    );
+    assert_eq!(
+        manager
+            .wallet_snapshot(&apart.id)
+            .await
+            .unwrap()
+            .balance
+            .total,
+        50_000,
+        "each wallet still shows the coin as its own"
+    );
+
+    // The server of the watched address tells the coin's value wrong:
+    // the total keeps what the engine read from the transaction.
+    {
+        let mut state = manager.state.lock().await;
+        let record = find_record_mut(&mut state.payload, &apart.id).unwrap();
+        record.address_state.as_mut().unwrap().utxos[0].value_sats = 40_000;
+    }
+    assert_eq!(total(&manager).await.total_sats, 51_000);
+
+    let elsewhere = manager.total_balance(Network::Testnet4).await.unwrap();
+    assert_eq!((elsewhere.total_sats, elsewhere.wallets), (0, 0));
+}
+
 /// A wallet removed leaves nothing in the vault that names it: its
 /// record, what was announced of it, the transactions this app
 /// broadcast that touch it, even one that touches another wallet too,

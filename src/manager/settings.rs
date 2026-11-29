@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use crate::chain::tor::{self, TorRoute, TorSettings, TorStatus};
+use crate::chain::tor::{self, TorActivity, TorRoute, TorSettings, TorStatus};
 use crate::chain::{
     self, BackendCheck, BackendConfig, BackendProblem, CertificateReport, CertificateStatus,
     Endpoint,
@@ -350,6 +350,16 @@ impl WalletManager {
     pub async fn tor_status(&self) -> TorStatus {
         let settings = self.state.lock().await.payload.settings.tor.clone();
         tor::status(&settings).await
+    }
+
+    /// Whether the connections of the active network go through Tor at
+    /// this instant, for an indicator: off when its backend is reached
+    /// directly, then what the transport says. Starts nothing; with
+    /// System Tor in use, one probe of its proxy.
+    pub async fn tor_activity(&self) -> TorActivity {
+        let needed = self.backend_needs_tor().await;
+        let settings = self.state.lock().await.payload.settings.tor.clone();
+        tor::activity(&settings, needed).await
     }
 
     /// Persists how `.onion` hosts are reached. A proxy address is

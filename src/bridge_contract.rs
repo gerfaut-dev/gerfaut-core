@@ -54,7 +54,9 @@ use crate::broadcast::{
 use crate::chain::connect::{ScannedBackendKind, parse_backend};
 use crate::chain::public::{PublicServer, ServerProtocol, public_servers};
 use crate::chain::tls::fingerprint_of;
-use crate::chain::tor::{LoopbackOwner, TorMode, TorRoute, TorSettings, TorStatus, TorVia};
+use crate::chain::tor::{
+    LoopbackOwner, TorActivity, TorMode, TorRoute, TorSettings, TorStatus, TorVia,
+};
 use crate::chain::{
     BackendCheck, BackendConfig, BackendProblem, CertificateReport, CertificateStatus,
 };
@@ -86,8 +88,8 @@ use crate::wallet::policy::{
     TimelockRef, address_snapshot, analyze,
 };
 use crate::wallet::snapshot::{
-    AddressEntry, AddressList, AddressRow, BalanceSnapshot, Keychain, NewTx, SyncReport, TxDetail,
-    TxIo, TxStatus, TxSummary, UtxoInfo, WalletSnapshot,
+    AddressEntry, AddressList, AddressRow, BalanceSnapshot, Keychain, NewTx, SyncReport,
+    TotalBalance, TxDetail, TxIo, TxStatus, TxSummary, UtxoInfo, WalletSnapshot,
 };
 use crate::wallet::tx_extras::{self, OpReturnData, op_return_of};
 use crate::watch::{
@@ -660,6 +662,41 @@ fn chain() -> Vec<Fixture> {
         ),
     ];
 
+    let activities = vec![
+        ("off", TorActivity::Off),
+        ("standby", TorActivity::Standby),
+        (
+            "connecting_built_in",
+            TorActivity::Connecting { percent: Some(40) },
+        ),
+        ("connecting", TorActivity::Connecting { percent: None }),
+        (
+            "on_built_in",
+            TorActivity::On {
+                via: TorVia::Embedded,
+            },
+        ),
+        (
+            "on_system",
+            TorActivity::On {
+                via: TorVia::System,
+            },
+        ),
+        (
+            "failed",
+            TorActivity::Failed {
+                error: "no Tor proxy answers at 127.0.0.1:9050".to_owned(),
+            },
+        ),
+    ];
+    reaches_every("TorActivity", &activities, 5, |activity| match activity {
+        TorActivity::Off => 0,
+        TorActivity::Standby => 1,
+        TorActivity::Connecting { .. } => 2,
+        TorActivity::On { .. } => 3,
+        TorActivity::Failed { .. } => 4,
+    });
+
     let idle = TorStatus {
         mode: TorMode::Auto,
         socks_proxy: "127.0.0.1:9050".to_owned(),
@@ -863,6 +900,7 @@ fn chain() -> Vec<Fixture> {
                 ),
             ],
         ),
+        fixture("TorActivity", activities),
     ]
 }
 
@@ -1245,6 +1283,29 @@ fn wallet() -> Vec<Fixture> {
         fixture(
             "BalanceSnapshot",
             vec![("settled", balance()), ("pending", pending_balance())],
+        ),
+        fixture(
+            "TotalBalance",
+            vec![
+                (
+                    "none",
+                    TotalBalance {
+                        network: Network::Mainnet,
+                        total_sats: 0,
+                        wallets: 0,
+                        unsynced: 0,
+                    },
+                ),
+                (
+                    "partly_synced",
+                    TotalBalance {
+                        network: Network::Signet,
+                        total_sats: 82_738_900,
+                        wallets: 4,
+                        unsynced: 1,
+                    },
+                ),
+            ],
         ),
         fixture("TxStatus", statuses),
         fixture(
