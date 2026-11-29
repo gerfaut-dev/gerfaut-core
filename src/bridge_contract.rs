@@ -310,7 +310,37 @@ fn fixtures() -> Vec<Fixture> {
     all.extend(prices());
     all.extend(live());
     all.extend(errors());
+    all.extend(diagnostics());
     all
+}
+
+/// What an app hands over for "Copy diagnostics", and the text it gets
+/// back, here one of a phone with no wallet: its lines are the core's
+/// to write, the apps only show and copy it.
+fn diagnostics() -> Vec<Fixture> {
+    use crate::diagnostic::{Diagnostic, DiagnosticContext};
+    let context = DiagnosticContext {
+        app_version: "0.1.1".to_owned(),
+        language: "en-US".to_owned(),
+    };
+    let text = [
+        "Gerfaut diagnostics",
+        "App: 0.1.1 (android)",
+        "Core: 0.1.1",
+        "System: Android 14 (API 34)",
+        "Architecture: aarch64",
+        "Language: en",
+        "Network: mainnet",
+        "Connection: public server",
+        "Tor: off, mode auto",
+        "Wallets: 0",
+        "Recent errors: none",
+    ]
+    .join("\n");
+    vec![
+        fixture("DiagnosticContext", vec![("context", context)]),
+        fixture("Diagnostic", vec![("no_wallet", Diagnostic { text })]),
+    ]
 }
 
 // --- public test material ----------------------------------------------
