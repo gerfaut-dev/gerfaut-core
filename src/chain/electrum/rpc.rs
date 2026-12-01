@@ -294,13 +294,15 @@ impl Connection {
 
     /// The next answer to one of the requests `waiting` for one. Lines
     /// that answer nothing asked, notifications among them, are read
-    /// and dropped.
+    /// and dropped, within the time the answer has: lines that answer
+    /// nothing take from it as much as silence does.
     async fn receive<T: DeserializeOwned>(
         &mut self,
         waiting: &HashMap<u64, usize>,
     ) -> Result<(u64, Result<T, CallError>), CallError> {
+        let deadline = tokio::time::Instant::now() + self.timeout;
         for _ in 0..MAX_STRAY {
-            let line = match tokio::time::timeout(self.timeout, self.reader.next_line()).await {
+            let line = match tokio::time::timeout_at(deadline, self.reader.next_line()).await {
                 Err(_) => {
                     return Err(CallError::Failed(Fault::outage(format!(
                         "timed out after {} s",
@@ -386,6 +388,25 @@ mod tests {
             while matches!(server.read(&mut asked).await, Ok(read) if read > 0) {}
         });
         Connection::over(Box::new(client), timeout)
+    }
+
+    /// Lines that answer nothing, sent each well within the time an
+    /// answer has, do not keep a call waiting past that time.
+    #[tokio::test]
+    async fn lines_that_answer_nothing_take_from_the_time_of_an_answer() {
+        let stray = (Duration::from_millis(300), r#"{"method":"x"}"#.to_owned());
+        let mut lines = vec![stray; 10];
+        lines.push((Duration::ZERO, r#"{"id":0,"result":5}"#.to_owned()));
+        let mut connection = scripted(lines, Duration::from_secs(1));
+        let started = std::time::Instant::now();
+        let answer = connection
+            .call::<Value>("blockchain.transaction.get", json!(["00"]))
+            .await;
+        assert_eq!(
+            answer.unwrap_err(),
+            CallError::Failed(Fault::outage("timed out after 1 s"))
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     /// A JSON-RPC error reads as a refusal in its words, a null one as
