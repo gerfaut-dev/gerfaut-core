@@ -32,6 +32,18 @@ use crate::network::Network;
 /// kilobytes; anything larger is not wallet material.
 const MAX_INPUT_LEN: usize = 64 * 1024;
 
+/// Characters of a file's own text an error message quotes at most.
+const MAX_QUOTED_CHARS: usize = 80;
+
+/// A piece of the imported text, as an error message quotes it: the
+/// first [`MAX_QUOTED_CHARS`] characters, then `…` when there is more.
+fn quoted(text: &str) -> String {
+    match text.char_indices().nth(MAX_QUOTED_CHARS) {
+        Some((cut, _)) => format!("{}…", &text[..cut]),
+        None => text.to_owned(),
+    }
+}
+
 /// Script type of a wallet, kept explicit next to the descriptors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -313,7 +325,7 @@ fn parse_bsms_record(input: &str) -> CoreResult<ParsedInput> {
                 kind: "bsms",
                 detail: format!(
                     "the first address in the record ({}) is not the one this descriptor derives ({derived}); the file may be altered or belong to another network",
-                    record.first_address
+                    quoted(&record.first_address)
                 ),
             });
         }
@@ -1504,8 +1516,9 @@ fn parse_json_export(input: &str) -> CoreResult<ParsedInput> {
             && !derives_first(&parsed, first)
         {
             return Err(export_error(format!(
-                "the first address of `{account_key}` ({first}) is not the one its key \
-                 derives; the file may be altered"
+                "the first address of `{account_key}` ({}) is not the one its key \
+                 derives; the file may be altered",
+                quoted(first)
             )));
         }
         parsed.kind = RecognizedKind::WalletExport;
@@ -2720,6 +2733,49 @@ mod tests {
         let other = format!(", \"desc\": \"pkh([0f056943/84h/1h/0h]{TPUB}/<0;1>/*)\"");
         let error = parse_input(&account(&other)).unwrap_err().to_string();
         assert!(error.contains("another script type"), "{error}");
+    }
+
+    #[test]
+    fn quoted_text_stops_at_eighty_characters() {
+        assert_eq!(quoted("tb1qshort"), "tb1qshort");
+        let exact = "é".repeat(MAX_QUOTED_CHARS);
+        assert_eq!(quoted(&exact), exact);
+        let long = format!("{exact}é");
+        assert_eq!(quoted(&long), format!("{exact}…"));
+    }
+
+    /// A file's own line in an error message is cut short, whichever of
+    /// the three checks quotes it.
+    #[test]
+    fn errors_quote_a_long_line_of_the_file_cut_short() {
+        let long = format!("tb1q{}", "x".repeat(4000));
+        let cut = format!("{}…", &long[..MAX_QUOTED_CHARS]);
+        let template = format!(
+            "wsh(sortedmulti(1,[9a6a2580/48'/1'/0'/2']{TPUB}/**,[00000000/48'/1'/0'/2']{TPUB}/**))"
+        );
+
+        let record = format!("BSMS 1.0\n{template}\n/0/*,/1/*\n{long}\n");
+        let error = parse_input(&record).unwrap_err().to_string();
+        assert!(error.contains(&format!("({cut})")), "{error}");
+        assert!(error.len() < 400, "{error}");
+
+        let restrictions = format!("/0/*,{long}");
+        let record = format!("BSMS 1.0\n{template}\n{restrictions}\ntb1q\n");
+        let error = parse_input(&record).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("`{}…`", &restrictions[..MAX_QUOTED_CHARS])),
+            "{error}"
+        );
+        assert!(error.len() < 400, "{error}");
+
+        let export = format!(
+            "{{\"chain\": \"XTN\", \"xfp\": \"0F056943\", \"bip84\": {{\"name\": \"p2wpkh\", \
+             \"xfp\": \"DEADBEEF\", \"deriv\": \"m/84h/1h/0h\", \"xpub\": \"{TPUB}\", \
+             \"first\": \"{long}\"}}}}"
+        );
+        let error = parse_input(&export).unwrap_err().to_string();
+        assert!(error.contains(&format!("({cut})")), "{error}");
+        assert!(error.len() < 400, "{error}");
     }
 
     /// A hardened step after an extended key, or a hardened wildcard,
