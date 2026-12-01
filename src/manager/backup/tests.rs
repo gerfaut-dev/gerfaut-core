@@ -1741,6 +1741,93 @@ async fn a_pin_already_in_the_vault_is_neither_replaced_nor_promised() {
     );
 }
 
+/// A wallet is its material, however the text of it is written: a
+/// backup that holds the vault's wallet with `h` for `'` and without its
+/// checksum, or its address in capitals, restores no second one, and the
+/// vault's wallet still catches up with the addresses that copy handed
+/// out. Two copies of a new wallet written two ways restore once, as far
+/// as the one that went further. A wallet that is really another, on
+/// another branch, is restored. Adding a wallet the restore brought back
+/// is refused as a duplicate, whichever way either was written.
+#[tokio::test]
+async fn a_wallet_written_another_way_is_restored_once() {
+    let origin = "[9a6a2580/84'/1'/0']";
+    let written = "[9a6a2580/84h/1h/0h]";
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    for input in [format!("wpkh({origin}{TPUB}/0/*)"), ADDRESS.to_owned()] {
+        manager
+            .add_wallet("Mine", &parse_input(&input).unwrap(), Network::Signet)
+            .await
+            .unwrap();
+    }
+    let descriptor = |name: &str, external: String, last: Option<u32>| BackupWallet {
+        kind: WalletKind::Descriptors {
+            external,
+            internal: None,
+            script: crate::input::ScriptKind::Segwit,
+        },
+        last_receive_index: last,
+        ..signet_wallet(name, 0)
+    };
+    let address = BackupWallet {
+        kind: WalletKind::SingleAddress {
+            address: ADDRESS.to_uppercase(),
+        },
+        ..signet_wallet("Address in capitals", 0)
+    };
+    let payload = BackupPayload {
+        version: BACKUP_VERSION,
+        created_at: 1_756_000_000,
+        wallets: vec![
+            descriptor("Mine with h", format!("wpkh({written}{TPUB}/0/*)"), Some(6)),
+            address,
+            descriptor("New", format!("wpkh({origin}{TPUB}/1/*)"), None),
+            descriptor("New with h", format!("wpkh({written}{TPUB}/1/*)"), Some(4)),
+            descriptor("Other", format!("wpkh({written}{TPUB}/2/*)"), None),
+        ],
+        backends: None,
+        electrum_certs: None,
+        gap_limit: None,
+    };
+    let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
+
+    let preview = manager
+        .preview_backup(&text, BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    let watched: Vec<_> = preview.wallets.iter().map(|w| w.already_watched).collect();
+    assert_eq!(watched, vec![true, true, false, true, false]);
+    let report = manager
+        .import_backup(&text, BACKUP_PASSWORD, &ImportChoices::default())
+        .await
+        .unwrap();
+    let added: Vec<_> = report.added.iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(added, vec!["New", "Other"]);
+    assert_eq!(report.skipped, 3);
+    assert_eq!(
+        handed_out(&manager).await,
+        vec![
+            ("Mine".to_owned(), Some(6)),
+            ("Mine".to_owned(), None),
+            ("New".to_owned(), Some(4)),
+            ("Other".to_owned(), None),
+        ]
+    );
+
+    let again = manager
+        .add_wallet(
+            "Again",
+            &parse_input(&format!("wpkh({written}{TPUB}/1/*)")).unwrap(),
+            Network::Signet,
+        )
+        .await;
+    assert!(
+        matches!(again, Err(CoreError::DuplicateWallet(ref name)) if name == "New"),
+        "{again:?}"
+    );
+}
+
 /// Two copies of one wallet in a backup come back as one: the preview
 /// marks the second as watched, which is what the restore makes of it.
 #[tokio::test]

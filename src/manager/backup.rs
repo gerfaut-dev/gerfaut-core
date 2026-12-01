@@ -19,8 +19,8 @@ use crate::wallet::meta::{MAX_GAP_LIMIT, MIN_GAP_LIMIT, WalletKind};
 
 use super::wallets::{bounded_name, clean_name};
 use super::{
-    WalletManager, check_material, engine_for, ensure_engine, find_record, find_record_mut,
-    find_watched, fresh_meta, record_with,
+    Identity, WalletManager, Watched, check_material, engine_for, ensure_engine, find_record,
+    find_record_mut, fresh_meta, record_with,
 };
 
 impl WalletManager {
@@ -107,7 +107,13 @@ impl WalletManager {
     pub async fn preview_backup(&self, source: &str, password: &str) -> CoreResult<BackupPreview> {
         let payload = backup::open(&backup::decode_source(source)?, password)?;
         let state = self.state.lock().await;
-        let plan = plan_restore(&state.payload, &payload, 0..payload.wallets.len());
+        let identities = identities(&payload);
+        let plan = plan_restore(
+            &state.payload,
+            &payload,
+            &identities,
+            0..payload.wallets.len(),
+        );
         Ok(BackupPreview {
             created_at: payload.created_at,
             has_settings: payload.has_settings(),
@@ -196,7 +202,13 @@ impl WalletManager {
                 .filter(|_| settings_applied)
                 .unwrap_or(state.payload.settings.gap_limit);
 
-            let plan = plan_restore(&state.payload, &payload, chosen.iter().copied());
+            let identities = identities(&payload);
+            let plan = plan_restore(
+                &state.payload,
+                &payload,
+                &identities,
+                chosen.iter().copied(),
+            );
 
             // Everything that can fail happens before the vault changes: a
             // descriptor the engine refused leaves nothing half-restored.
@@ -217,7 +229,7 @@ impl WalletManager {
                     Fate::Restored(mut engine) => {
                         if let (Some(engine), Some(last)) = (
                             engine.as_deref_mut(),
-                            furthest_handed_out(&payload, wallet),
+                            furthest_handed_out(&payload, &identities, index),
                         ) {
                             reveal_handed_out(engine, last);
                         }
@@ -249,7 +261,7 @@ impl WalletManager {
             // watched. What revealing staged on their engines is stored
             // with the rest below. Revealing only ever moves forward: a
             // wallet that went further here keeps its own addresses.
-            let caught_up = watched_handed_out(&state.payload, &payload);
+            let caught_up = watched_handed_out(&state.payload, &payload, &identities);
             let mut caught_up_sets = Vec::with_capacity(caught_up.len());
             for (id, last) in caught_up {
                 match ensure_engine(&mut state, &id) {
@@ -357,27 +369,27 @@ enum Fate {
 /// back as one; every other has its engine built ([`restorable`]), the
 /// one the import keeps. Whatever building it refuses, the preview shows
 /// refused: it never promises a wallet the import then refuses, nor
-/// skips as a copy one whose first copy is refused.
+/// skips as a copy one whose first copy is refused. Two wallets are one
+/// by their [`Identity`], `identities` those of the backup's wallets.
 fn plan_restore(
     vault: &VaultPayload,
     payload: &BackupPayload,
+    identities: &[Identity],
     chosen: impl IntoIterator<Item = usize>,
 ) -> RestorePlan {
-    let mut restored: Vec<&BackupWallet> = Vec::new();
+    let watched = Watched::of(vault);
+    let mut restored: Vec<&Identity> = Vec::new();
     let wallets = chosen
         .into_iter()
         .map(|index| {
             let wallet = &payload.wallets[index];
-            let watched = find_watched(vault, wallet.network, &wallet.kind).is_some()
-                || restored.iter().any(|earlier| {
-                    earlier.network == wallet.network && earlier.kind == wallet.kind
-                });
-            let fate = if watched {
+            let identity = &identities[index];
+            let fate = if watched.find(identity).is_some() || restored.contains(&identity) {
                 Fate::Watched
             } else {
                 match restorable(wallet) {
                     Ok(engine) => {
-                        restored.push(wallet);
+                        restored.push(identity);
                         Fate::Restored(engine.map(Box::new))
                     }
                     Err(error) => Fate::Refused(error),
@@ -578,29 +590,50 @@ fn last_receive_index(state: &mut super::ManagerState, id: &str) -> Option<u32> 
     }
 }
 
-/// The furthest receive index any copy of `wallet` in the backup handed
-/// out: a backup may hold one wallet twice, and only one copy is
-/// restored, whichever were chosen.
-fn furthest_handed_out(payload: &BackupPayload, wallet: &BackupWallet) -> Option<u32> {
+/// The [`Identity`] of each wallet of the backup, by index, read once
+/// for every comparison a restore makes.
+fn identities(payload: &BackupPayload) -> Vec<Identity> {
     payload
         .wallets
         .iter()
-        .filter(|copy| copy.network == wallet.network && copy.kind == wallet.kind)
-        .filter_map(|copy| copy.last_receive_index)
+        .map(|wallet| Identity::of(wallet.network, &wallet.kind))
+        .collect()
+}
+
+/// The furthest receive index any copy of the wallet at `index` in the
+/// backup handed out: a backup may hold one wallet twice, and only one
+/// copy is restored, whichever were chosen. `identities` are those of
+/// the backup's wallets ([`identities`]).
+fn furthest_handed_out(
+    payload: &BackupPayload,
+    identities: &[Identity],
+    index: usize,
+) -> Option<u32> {
+    payload
+        .wallets
+        .iter()
+        .zip(identities)
+        .filter(|(_, identity)| **identity == identities[index])
+        .filter_map(|(copy, _)| copy.last_receive_index)
         .max()
 }
 
 /// The descriptor wallets of the vault that `payload` holds too, by id,
 /// with the furthest receive address any of its copies says was handed
 /// out ([`furthest_handed_out`]). A wallet with a single address has
-/// nothing to catch up.
-fn watched_handed_out(vault: &VaultPayload, payload: &BackupPayload) -> Vec<(String, u32)> {
+/// nothing to catch up. `identities` are those of the backup's wallets.
+fn watched_handed_out(
+    vault: &VaultPayload,
+    payload: &BackupPayload,
+    identities: &[Identity],
+) -> Vec<(String, u32)> {
+    let watched = Watched::of(vault);
     let mut found: Vec<(String, u32)> = Vec::new();
-    for wallet in &payload.wallets {
+    for (wallet, identity) in payload.wallets.iter().zip(identities) {
         let Some(last) = wallet.last_receive_index else {
             continue;
         };
-        let Some(record) = find_watched(vault, wallet.network, &wallet.kind) else {
+        let Some(record) = watched.find(identity) else {
             continue;
         };
         if !matches!(record.meta.kind, WalletKind::Descriptors { .. }) {
