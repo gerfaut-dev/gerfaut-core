@@ -524,6 +524,48 @@ async fn tor_settings_are_checked_and_persisted() {
     );
 }
 
+/// The automatic backend through Tor with no Tor to go through: the
+/// sync fails as Tor's, and the rotation in the clear is never asked,
+/// whatever it would have answered. What is not a sync goes through
+/// Tor too.
+#[tokio::test]
+async fn the_automatic_backend_through_tor_never_falls_back_to_the_clear() {
+    let clear = crate::testkit::FakeMempool::start(false, 0).await;
+    let _stand_in = crate::chain::public::stand_in(&[format!("http://{}/api", clear.address)], &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let parsed = parse_input(MULTIPATH).unwrap();
+    let meta = manager
+        .add_wallet("Over Tor", &parsed, Network::Signet)
+        .await
+        .unwrap();
+    manager
+        .set_backend(
+            Network::Signet,
+            BackendConfig::Public {
+                server: None,
+                tor: true,
+            },
+        )
+        .await
+        .unwrap();
+    manager
+        .set_tor_settings(TorSettings {
+            mode: TorMode::System,
+            socks_proxy: Some(closed_port().await),
+        })
+        .await
+        .unwrap();
+
+    let error = manager.sync_wallet(&meta.id).await.unwrap_err();
+    assert!(matches!(error, CoreError::Tor(_)), "{error}");
+    assert!(manager.uses_tor().await);
+    assert!(
+        clear.state.lock().unwrap().paths.is_empty(),
+        "the clear rotation was asked"
+    );
+}
+
 #[tokio::test]
 async fn an_onion_backend_without_tor_fails_before_any_connection() {
     let dir = tempfile::tempdir().unwrap();

@@ -800,9 +800,23 @@ fn automatic_endpoints(network: Network) -> CoreResult<Vec<Endpoint>> {
 /// operators, and nothing in the clear, even when no onion is listed
 /// for the network.
 fn onion_endpoints(network: Network) -> CoreResult<Vec<Endpoint>> {
-    Err(CoreError::BackendUnavailable(format!(
-        "no public server over Tor exists for {network}"
-    )))
+    let urls = public::onion_rotation(network);
+    if urls.is_empty() {
+        return Err(CoreError::BackendUnavailable(format!(
+            "no public server over Tor exists for {network}"
+        )));
+    }
+    Ok(urls
+        .iter()
+        .map(|url| Endpoint::Esplora((*url).to_owned()))
+        .collect())
+}
+
+/// The operator of an onion endpoint of the catalogue, which its host
+/// does not tell: see [`public::onion_operator`]. `None` for any other
+/// endpoint.
+pub(crate) fn onion_operator(endpoint: &Endpoint) -> Option<&'static str> {
+    host_of(endpoint.url()).and_then(|host| public::onion_operator(&host))
 }
 
 /// How long a whole sync attempt against one endpoint may take, every
@@ -1237,11 +1251,17 @@ pub(crate) fn send_order(
     };
     endpoints.retain(|endpoint| *endpoint != live);
     let live_host = host_of(live.url());
+    let live_operator = onion_operator(&live);
     let web = endpoints.iter().position(|endpoint| {
         matches!(endpoint, Endpoint::Esplora(_))
-            && live_host
-                .as_deref()
-                .is_some_and(|host| same_operator(host, &endpoint.label()))
+            && match live_operator {
+                // An onion of the catalogue: its operator's onion web
+                // API, which no host would tell.
+                Some(operator) => onion_operator(endpoint) == Some(operator),
+                None => live_host
+                    .as_deref()
+                    .is_some_and(|host| same_operator(host, &endpoint.label())),
+            }
     });
     let web = web.map(|position| endpoints.remove(position));
     let first: Vec<Endpoint> = match (purpose, web) {
@@ -2786,6 +2806,56 @@ mod tests {
             send_order(vec![live.clone()], Some(live.clone()), Purpose::Preview),
             [live]
         );
+    }
+
+    /// Through Tor, the operator of the watch's onion server is the one
+    /// the catalogue names, which no onion host tells: Blockstream's
+    /// onion web API goes with its onion Electrum server, and nothing
+    /// sent leaves the onions.
+    #[test]
+    fn what_is_sent_through_tor_goes_to_the_operator_of_the_watch_first() {
+        let over_tor = BackendConfig::Public {
+            server: None,
+            tor: true,
+        };
+        let rotation = endpoints(&over_tor, Network::Mainnet, &TrustedCerts::new()).unwrap();
+        let live = Endpoint::Electrum(electrum::Target::new(
+            "tcp://btcmxqzlrigojf2sdp6ekwjibucdqifpw34yidjez3x7ecdtbkuzavid.onion:50001",
+            None,
+        ));
+        let web = Endpoint::Esplora(
+            "http://explorerzydxu5ecjrkwceayqybizmpjjznk5izmitf2modhcusuqlid.onion/api".to_owned(),
+        );
+        let preview = send_order(rotation.clone(), Some(live.clone()), Purpose::Preview);
+        assert_eq!(preview[..2], [web.clone(), live.clone()]);
+        let broadcast = send_order(rotation.clone(), Some(live.clone()), Purpose::Broadcast);
+        assert_eq!(broadcast[..2], [live.clone(), web.clone()]);
+        for sent in [preview, broadcast] {
+            assert_eq!(sent.len(), rotation.len() + 1);
+            assert!(sent.iter().all(Endpoint::is_onion), "{sent:?}");
+        }
+    }
+
+    /// The automatic backend through Tor syncs from the onions of its
+    /// operators and from nothing in the clear; where no operator
+    /// publishes one, from nothing at all, never the rotation in the
+    /// clear.
+    #[test]
+    fn the_automatic_backend_through_tor_reaches_onions_only() {
+        let over_tor = BackendConfig::Public {
+            server: None,
+            tor: true,
+        };
+        for network in [Network::Mainnet, Network::Signet, Network::Testnet4] {
+            let reached = endpoints(&over_tor, network, &TrustedCerts::new()).unwrap();
+            assert!(!reached.is_empty(), "{network}");
+            assert!(reached.iter().all(Endpoint::is_onion), "{reached:?}");
+            assert!(needs_tor(&reached));
+        }
+        assert!(matches!(
+            endpoints(&over_tor, Network::Regtest, &TrustedCerts::new()),
+            Err(CoreError::BackendUnavailable(_))
+        ));
     }
 
     /// The node's words for a transaction it already holds, in its

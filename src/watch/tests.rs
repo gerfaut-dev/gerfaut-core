@@ -2200,6 +2200,65 @@ fn the_automatic_backend_prefers_a_server_that_pushes() {
     );
 }
 
+/// The automatic backend through Tor: the onion Electrum servers of one
+/// operator of the onion rotation, then the very onions a sync is sent
+/// to, in their order, and nothing in the clear. A sync that follows
+/// the watch finds its server among them, and stays with its operator.
+#[test]
+fn the_automatic_backend_through_tor_watches_onions_only() {
+    let over_tor = BackendConfig::Public {
+        server: None,
+        tor: true,
+    };
+    let certs = crate::chain::TrustedCerts::new();
+    for network in [Network::Mainnet, Network::Signet, Network::Testnet4] {
+        let watched = servers_for(&over_tor, network, &certs).unwrap();
+        let synced = crate::chain::endpoints(&over_tor, network, &certs).unwrap();
+        assert!(watched.iter().all(Endpoint::is_onion), "{watched:?}");
+        let (pushing, rotating): (Vec<Endpoint>, Vec<Endpoint>) = watched
+            .into_iter()
+            .partition(|endpoint| matches!(endpoint, Endpoint::Electrum(_)));
+        assert_eq!(rotating, synced, "{network}");
+        let operators: std::collections::BTreeSet<_> = pushing
+            .iter()
+            .map(|endpoint| crate::chain::onion_operator(endpoint).expect("in the catalogue"))
+            .collect();
+        assert!(operators.len() <= 1, "{network}: {operators:?}");
+        for operator in operators {
+            assert!(
+                synced
+                    .iter()
+                    .any(|endpoint| crate::chain::onion_operator(endpoint) == Some(operator))
+            );
+        }
+    }
+
+    // Mainnet: Blockstream's two onion Electrum servers first, each the
+    // other's sibling for the tip of a stale one.
+    let mainnet = servers_for(&over_tor, Network::Mainnet, &certs).unwrap();
+    assert_eq!(
+        mainnet
+            .iter()
+            .map(|endpoint| crate::chain::onion_operator(endpoint).unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "blockstream.info",
+            "blockstream.info",
+            "mempool.space",
+            "blockstream.info",
+            "mempool.emzy.de"
+        ]
+    );
+    assert!(matches!(mainnet[0], Endpoint::Electrum(_)));
+    assert!(matches!(mainnet[1], Endpoint::Electrum(_)));
+    let found: Vec<Endpoint> = electrum::siblings(mainnet.clone(), &mainnet[0])
+        .into_iter()
+        .map(|(other, _)| other)
+        .collect();
+    assert_eq!(found, [mainnet[1].clone()]);
+    assert!(servers_for(&over_tor, Network::Regtest, &certs).is_err());
+}
+
 /// Wallets each below what a watch takes of one, together past what it
 /// takes of all: the tail of each is cut, and each is reported whole at
 /// the start, since nothing will say what those scripts did. A wallet

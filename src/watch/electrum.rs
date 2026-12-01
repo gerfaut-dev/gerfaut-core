@@ -1260,9 +1260,18 @@ pub(super) fn siblings(candidates: Vec<Endpoint>, endpoint: &Endpoint) -> Vec<(E
         .into_iter()
         .filter(|other| other != endpoint && other.is_onion() == endpoint.is_onion())
         .filter(|other| {
-            let theirs = other.label();
-            crate::chain::same_operator(&theirs, &ours)
-                || crate::chain::same_operator(&ours, &theirs)
+            match (
+                crate::chain::onion_operator(other),
+                crate::chain::onion_operator(endpoint),
+            ) {
+                // Onions of the catalogue: the operator it names them by.
+                (Some(theirs), Some(ours)) => theirs == ours,
+                _ => {
+                    let theirs = other.label();
+                    crate::chain::same_operator(&theirs, &ours)
+                        || crate::chain::same_operator(&ours, &theirs)
+                }
+            }
         })
         .filter_map(|other| match &other {
             Endpoint::Electrum(target) => {

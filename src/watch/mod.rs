@@ -2278,6 +2278,21 @@ pub(crate) fn servers_for(
             .map(|(_, endpoint)| endpoint);
         endpoints.splice(0..0, pushing);
     }
+    // Through Tor, the onion Electrum servers of the first operator of
+    // the onion rotation, told by the catalogue: an onion host names no
+    // operator.
+    if matches!(
+        config.backend,
+        BackendConfig::Public {
+            server: None,
+            tor: true
+        }
+    ) {
+        let pushing = chain::public::onion_pushing(config.network)
+            .into_iter()
+            .map(|url| Endpoint::Electrum(chain::electrum::Target::new(url, None)));
+        endpoints.splice(0..0, pushing);
+    }
     Ok(endpoints)
 }
 
