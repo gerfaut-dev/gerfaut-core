@@ -123,16 +123,23 @@ pub(crate) fn run(client: &impl ElectrumApi, plan: Plan) -> Result<Synced, Error
     let gap = (stop_gap as usize).max(1);
     for Scan {
         keychain,
-        mut spks,
+        spks,
         revealed,
     } in scans
     {
+        let mut spks = spks.peekable();
         let mut unused = 0usize;
         'scan: loop {
-            let batch: Vec<(u32, ScriptBuf)> = spks
-                .by_ref()
-                .take(walk_batch(stop_gap, gap - unused))
-                .collect();
+            // Up to the last address revealed, the batches are as long as
+            // a routine sync's: it asks for every one of them already, so
+            // the server learns nothing a short batch would keep from it.
+            let size = match (revealed, spks.peek()) {
+                (Some(last), Some((index, _))) if *index <= last => {
+                    usize::try_from(last - index).map_or(LIST_BATCH, |n| (n + 1).min(LIST_BATCH))
+                }
+                _ => walk_batch(stop_gap, gap - unused),
+            };
+            let batch: Vec<(u32, ScriptBuf)> = spks.by_ref().take(size).collect();
             if batch.is_empty() {
                 break;
             }

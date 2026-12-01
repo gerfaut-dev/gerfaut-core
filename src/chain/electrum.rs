@@ -1388,6 +1388,56 @@ mod tests {
         }
     }
 
+    /// The addresses a wallet revealed are walked in batches as long as a
+    /// routine sync's, the gap after them a gap at a time: a restore that
+    /// revealed thousands waits on ElectrumX once every fifty, not every
+    /// twenty.
+    #[tokio::test]
+    async fn a_walk_reads_revealed_addresses_in_long_batches() {
+        use bdk_wallet::KeychainKind;
+        use bdk_wallet::bitcoin::constants::genesis_block;
+        use bdk_wallet::chain::{BlockId, CheckPoint};
+
+        use crate::testkit::FakeElectrum;
+        let server = FakeElectrum::start().await;
+        server.state.lock().unwrap().hold = Some((usize::MAX, Duration::from_millis(20)));
+        let genesis = genesis_block(bdk_wallet::bitcoin::Network::Signet).block_hash();
+        let spks = (0u32..).map(|i| {
+            let script = format!("0014{i:04x}{}", "cd".repeat(18));
+            (i, ScriptBuf::from_hex(&script).unwrap())
+        });
+        let plan = crate::chain::Plan {
+            network: crate::network::Network::Signet,
+            tip: CheckPoint::new(BlockId {
+                height: 0,
+                hash: genesis,
+            }),
+            start_time: 0,
+            scripts: Vec::new(),
+            scans: vec![crate::chain::Scan {
+                keychain: KeychainKind::External,
+                spks: Box::new(spks),
+                revealed: Some(119),
+            }],
+            stop_gap: 20,
+            reading: crate::chain::Reading::Complete,
+            held: crate::chain::Held::default(),
+            told: None,
+        };
+        let target = Target::new(format!("tcp://{}", server.address), None);
+        sync(&target, plan, None, Duration::from_secs(60))
+            .await
+            .unwrap();
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.held_most, 50);
+        let read = state
+            .asked
+            .iter()
+            .filter(|method| *method == "blockchain.scripthash.get_history")
+            .count();
+        assert_eq!(read, 140);
+    }
+
     /// A walk counts an address used only once a transaction pays it: a
     /// server that lists, for each of the first 200 addresses, a
     /// transaction of someone else's that pays none of them has the walk
