@@ -523,6 +523,32 @@ pub(crate) fn height_limit(network: Network, now: u64) -> u32 {
     u32::try_from(elapsed / FASTEST_BLOCK_SECS).unwrap_or(u32::MAX)
 }
 
+/// The least time a tip proven at a moment is given to grow from it,
+/// in seconds: a year. The moment is the device's clock at the sync
+/// that proved it, and a clock may have been ahead then, or set back
+/// since: a year of blocks at one a minute is some ten years of the
+/// real chain.
+const PROVEN_TIP_SLACK_SECS: u64 = 365 * 24 * 3_600;
+
+/// The highest block a chain of `network` can have reached at `now`,
+/// knowing that a sync proved `height` its tip at `at`, both in unix
+/// seconds: one block a minute since then, ten times any pace there
+/// is, and never less than a year of them ([`PROVEN_TIP_SLACK_SECS`]),
+/// so that a device left off for months, or a clock gone wrong, still
+/// reads the blocks found meanwhile. Never above [`height_limit`].
+/// Mainnet alone binds a tip to its height ([`proof::height`]): on the
+/// other networks the tip of a sync is a server's word, and the limit
+/// stays [`height_limit`].
+pub(crate) fn height_limit_from(network: Network, height: u32, at: u64, now: u64) -> u32 {
+    let limit = height_limit(network, now);
+    if network != Network::Mainnet {
+        return limit;
+    }
+    let elapsed = now.saturating_sub(at).max(PROVEN_TIP_SLACK_SECS);
+    let margin = u32::try_from(elapsed / FASTEST_BLOCK_SECS).unwrap_or(u32::MAX);
+    height.saturating_add(margin).min(limit)
+}
+
 pub(crate) use proof::has_proof_of_work;
 
 /// Whether a backend URL points at a Tor hidden service. Onion hosts
@@ -2152,6 +2178,40 @@ mod tests {
             assert!(height_limit(network, 0) > 1_000_000, "{network}");
         }
         assert_eq!(height_limit(Network::Regtest, now), u32::MAX);
+    }
+
+    /// From a mainnet tip a sync proved, the highest tip is a year of
+    /// blocks at one a minute past it, more the longer since, and never
+    /// past what the clock alone allows. Elsewhere, the clock alone.
+    #[test]
+    fn a_proven_tip_bounds_the_tips_after_it() {
+        const YEAR: u64 = 365 * 24 * 3600;
+        let now = 1_790_812_800 + YEAR;
+        let tip = 950_000;
+        let bound = height_limit_from(Network::Mainnet, tip, now, now);
+        assert_eq!(bound, tip + 525_600);
+        assert!(bound < 9_000_000);
+        // Off for two years: more room, two years of blocks a minute.
+        let later = height_limit_from(Network::Mainnet, tip, now, now + 2 * YEAR);
+        assert_eq!(later, tip + 2 * 525_600);
+        // Proven by a clock far ahead, now set right: still a year.
+        assert_eq!(
+            height_limit_from(Network::Mainnet, tip, now + 5 * YEAR, now),
+            tip + 525_600
+        );
+        // A stamp written before heights were proven is no tighter than
+        // the clock.
+        assert_eq!(
+            height_limit_from(Network::Mainnet, u32::MAX, now, now),
+            height_limit(Network::Mainnet, now)
+        );
+        for network in [Network::Signet, Network::Testnet4, Network::Regtest] {
+            assert_eq!(
+                height_limit_from(network, tip, now, now),
+                height_limit(network, now),
+                "{network}"
+            );
+        }
     }
 
     /// A mainnet header is held to the work its target asks for; a signet

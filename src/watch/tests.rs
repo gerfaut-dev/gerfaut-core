@@ -2031,6 +2031,44 @@ async fn one_impossible_height_does_not_hide_later_blocks() {
     );
 }
 
+/// On mainnet, a height far past what the chain can have grown since
+/// the tip a sync proved is not read either, though the clock alone
+/// would allow it: the blocks after it are heard.
+#[tokio::test]
+async fn a_height_far_past_the_proven_tip_does_not_hide_later_blocks() {
+    let server = FakeMempool::start(false, 0).await;
+    server.state.lock().unwrap().genesis = Some(bdk_wallet::bitcoin::Network::Bitcoin);
+    let mainnet = WatchConfig {
+        network: Network::Mainnet,
+        ..config(server.backend())
+    };
+    let (watch, mut events) = LiveWatch::start_with(
+        mainnet,
+        vec![wallet("a", &[1, 2], &[2], true)],
+        Some(timings()),
+    );
+    watch.set_proven_tip(Some(ProvenTip {
+        height: 500,
+        at: crate::now_secs(),
+    }));
+    until(&watch, "polling", |s| s.state == WatchState::Polling).await;
+    reported(&mut events, &["a"], ChangeReason::Started).await;
+
+    let far = 5_000_000;
+    assert!(far <= crate::chain::height_limit(Network::Mainnet, crate::now_secs()));
+    server.state.lock().unwrap().tip = far;
+    no_event(&mut events, Duration::from_millis(300)).await;
+    server.state.lock().unwrap().tip = 501;
+    assert_eq!(
+        next_event(&mut events).await,
+        WatchEvent::NewBlock { height: 501 }
+    );
+    assert_eq!(
+        next_event(&mut events).await,
+        changed("a", ChangeReason::NewBlock, false)
+    );
+}
+
 /// Another backend: the old connection is closed, the new one opened,
 /// and nothing of the old baseline is compared with the new server.
 #[tokio::test]
