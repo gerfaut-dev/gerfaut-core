@@ -121,7 +121,12 @@ pub(crate) fn run(client: &impl ElectrumApi, plan: Plan) -> Result<Synced, Error
 
     let mut last_active = BTreeMap::new();
     let gap = (stop_gap as usize).max(1);
-    for Scan { keychain, mut spks } in scans {
+    for Scan {
+        keychain,
+        mut spks,
+        revealed,
+    } in scans
+    {
         let mut unused = 0usize;
         'scan: loop {
             let batch: Vec<(u32, ScriptBuf)> = spks
@@ -159,6 +164,8 @@ pub(crate) fn run(client: &impl ElectrumApi, plan: Plan) -> Result<Synced, Error
                 if pass.paid(script, &history) {
                     unused = 0;
                     last_active.insert(keychain, *index);
+                } else if revealed.is_some_and(|last| *index <= last) {
+                    unused = 0;
                 } else {
                     unused = unused.saturating_add(1);
                     if unused >= gap {

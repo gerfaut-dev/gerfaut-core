@@ -102,7 +102,8 @@ pub(crate) enum Reach {
     /// has some listed whatever its counters say.
     Complete,
     /// Every script from the first one of each keychain, with the gap
-    /// limit: a first sync, or a rescan.
+    /// limit, and every revealed one the walk stopped short of: a first
+    /// sync, or a rescan.
     Full,
 }
 
@@ -165,6 +166,7 @@ fn plan_for(engine: &bdk_wallet::Wallet, reach: &Reach, gap_limit: u32) -> (chai
                 .map(|(keychain, descriptor)| chain::Scan {
                     keychain,
                     spks: Box::new(SpkIterator::new(descriptor.clone())),
+                    revealed: engine.spk_index().last_revealed_index(keychain),
                 })
                 .collect();
             (Vec::new(), scans, chain::Reading::Complete)
@@ -183,6 +185,7 @@ fn plan_for(engine: &bdk_wallet::Wallet, reach: &Reach, gap_limit: u32) -> (chai
                     engine.public_descriptor(KeychainKind::External).clone(),
                     next..,
                 )),
+                revealed: None,
             };
             let reading = if reach == Reach::Checked {
                 chain::Reading::Checked

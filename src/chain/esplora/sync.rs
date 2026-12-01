@@ -258,7 +258,12 @@ pub(crate) async fn run(client: &Client, plan: Plan) -> Result<Synced, Fault> {
     // complete the gap: the server learns of no more than the gap past
     // the last address used.
     let gap = (stop_gap as usize).max(1);
-    for Scan { keychain, mut spks } in scans {
+    for Scan {
+        keychain,
+        mut spks,
+        revealed,
+    } in scans
+    {
         let mut unused = 0usize;
         loop {
             let batch: Vec<(u32, ScriptBuf)> = spks
@@ -277,6 +282,8 @@ pub(crate) async fn run(client: &Client, plan: Plan) -> Result<Synced, Fault> {
                 if paid(script, &read, &held) {
                     unused = 0;
                     last_active.insert(keychain, *index);
+                } else if revealed.is_some_and(|last| *index <= last) {
+                    unused = 0;
                 } else {
                     unused = unused.saturating_add(1);
                 }
@@ -1492,6 +1499,7 @@ mod tests {
                 scans: vec![crate::chain::Scan {
                     keychain: bdk_wallet::KeychainKind::External,
                     spks: Box::new(spks),
+                    revealed: None,
                 }],
                 stop_gap,
                 reading: Reading::Complete,
@@ -1515,6 +1523,59 @@ mod tests {
             heard.dedup();
             assert_eq!(heard, (0..stop_gap).collect::<Vec<_>>(), "gap {stop_gap}");
         }
+    }
+
+    /// A keychain revealed up to an index is walked through it, and a gap
+    /// past it, though nothing on it was paid: a full scan reads every
+    /// address the wallet handed out, as a routine sync does.
+    #[tokio::test]
+    async fn a_walk_goes_a_gap_past_the_last_revealed_address() {
+        use crate::testkit::FakeMempool;
+        fn walked(i: u32) -> String {
+            format!("0014{i:04x}{}", "cd".repeat(18))
+        }
+        let server = FakeMempool::start(false, 0).await;
+        let client =
+            super::super::client_for_run(&format!("http://{}/api", server.address), None).unwrap();
+        let genesis =
+            bdk_wallet::bitcoin::constants::genesis_block(bdk_wallet::bitcoin::Network::Signet)
+                .block_hash();
+        let spks = (0u32..).map(|i| (i, ScriptBuf::from_hex(&walked(i)).unwrap()));
+        let plan = Plan {
+            network: Network::Signet,
+            tip: CheckPoint::new(BlockId {
+                height: 0,
+                hash: genesis,
+            }),
+            start_time: 0,
+            scripts: Vec::new(),
+            scans: vec![crate::chain::Scan {
+                keychain: bdk_wallet::KeychainKind::External,
+                spks: Box::new(spks),
+                revealed: Some(30),
+            }],
+            stop_gap: 20,
+            reading: Reading::Complete,
+            held: Held::default(),
+            told: None,
+        };
+        let synced = run(&client, plan).await.unwrap();
+        assert!(synced.update.last_active_indices.is_empty());
+        let index_of: HashMap<String, u32> = (0..100)
+            .map(|i| (FakeMempool::rest_key(&walked(i)), i))
+            .collect();
+        let mut heard: Vec<u32> = server
+            .state
+            .lock()
+            .unwrap()
+            .paths
+            .iter()
+            .filter_map(|path| path.split_once("/scripthash/"))
+            .map(|(_, rest)| index_of[rest.split('/').next().unwrap()])
+            .collect();
+        heard.sort_unstable();
+        heard.dedup();
+        assert_eq!(heard, (0..51).collect::<Vec<_>>());
     }
 
     /// A walk counts an address used only once a transaction pays it: a
@@ -1584,6 +1645,7 @@ mod tests {
                 scans: vec![crate::chain::Scan {
                     keychain: KeychainKind::External,
                     spks: Box::new(SpkIterator::new(descriptor)),
+                    revealed: None,
                 }],
                 stop_gap: GAP,
                 reading: Reading::Complete,
