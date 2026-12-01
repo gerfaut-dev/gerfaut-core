@@ -259,6 +259,13 @@ pub(crate) const IMPOSSIBLE_TIP: &str = "the server claims a block height no cha
 /// refused with.
 pub(crate) const UNWORKED_TIP: &str = "the server's tip is a header no one mined";
 
+/// What a server that puts, in place of a block of the wallet, a header
+/// without the work of its height ([`has_proof_of_work`]) is refused
+/// with: below its latest blocks, the block it names there goes into the
+/// wallet's chain as it is.
+pub(crate) const UNWORKED_BLOCK: &str =
+    "the server replaces a block of the wallet with a header no one mined";
+
 /// The tip a server announced over Electrum, `height` and its `header`,
 /// checked as the sync of a descriptor wallet checks it: no higher than
 /// any chain of `network` can have reached ([`height_limit`]), and with

@@ -55,7 +55,7 @@ use crate::chain::proof::{
 };
 use crate::chain::{
     BEHIND, FAR_BEHIND, Fault, Held, IMPOSSIBLE_TIP, Plan, Reading, Scan, ScriptFacts, Synced,
-    TIP_LAG_MAX, follows_far_below, has_proof_of_work, height_limit,
+    TIP_LAG_MAX, UNWORKED_BLOCK, follows_far_below, has_proof_of_work, height_limit,
 };
 use crate::network::Network;
 /// Pages read of one script at most: 10,000 confirmed transactions. A
@@ -1186,7 +1186,10 @@ impl Meeting {
     /// Walks the wallet's chain down from its tip to a block the server
     /// has too. The first block they disagree on has the server's
     /// genesis block checked: one of another network would otherwise
-    /// cost a request for every block the wallet holds.
+    /// cost a request for every block the wallet holds. A block the
+    /// server puts in place of the wallet's below its latest blocks
+    /// carries the work of its height, its header read for it, or the
+    /// server is refused.
     async fn find(
         client: &Client,
         network: Network,
@@ -1212,6 +1215,17 @@ impl Meeting {
             }
             if conflicts.is_empty() {
                 super::check_network(client, network).await?;
+            }
+            // Below the latest blocks, checked already, the block the
+            // server names goes into the wallet's chain as it is: its
+            // header must carry the work of its height.
+            if !latest.contains_key(&local.height()) {
+                let worked = block_header(client, remote)
+                    .await?
+                    .is_some_and(|header| has_proof_of_work(network, local.height(), &header));
+                if !worked {
+                    return Err(Fault::other(UNWORKED_BLOCK));
+                }
             }
             conflicts.push(BlockId {
                 height: local.height(),

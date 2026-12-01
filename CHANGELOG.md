@@ -86,6 +86,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A backup sealed at envelope version 1 is refused as unreadable: every backup Gerfaut ever wrote is at version 2 or later. A vault at version 1 still opens.
 - The record of failed unlock attempts is replaced with a retry on Windows, as the vault is. When a success cannot remove it, it is emptied instead.
 - The built-in Tor client is arti 2.8.0, with its security fixes. arti now carries the fix for the clock limit search that never ended on Windows, so the core stops replacing `saturating-time` with a patched copy.
+- A block that a server puts in place of one of the wallet's, below its latest blocks, must carry the work of its height, over Electrum and Esplora alike, even where no confirmation of the wallet sits. Over Esplora, this costs one more request per block replaced there.
 
 ## [0.1.0] - 2026-10-21
 
