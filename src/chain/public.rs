@@ -644,9 +644,12 @@ mod tests {
                 };
                 let mut reached = false;
                 for attempt in 1..=2 {
-                    let checked =
-                        crate::chain::check::check(&[endpoint.clone()], network, Some(&proxy))
-                            .await;
+                    let checked = crate::chain::check::check(
+                        std::slice::from_ref(&endpoint),
+                        network,
+                        Some(&proxy),
+                    )
+                    .await;
                     eprintln!("{network} {} (try {attempt}): {checked:?}", onion.url);
                     if matches!(checked, BackendCheck::Reached { .. }) {
                         reached = true;
