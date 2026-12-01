@@ -1442,7 +1442,20 @@ fn classify_address(
     }
     // Canonical form: bech32 lowercased, base58 unchanged. The network
     // itself was validated just above.
-    let canonical = address.assume_checked().to_string();
+    let address = address.assume_checked();
+    // An address watched alone pays a key or a script someone holds:
+    // a witness program of a version or length no standard gives
+    // meaning to, or the keyless anchor, is not one.
+    use bdk_wallet::bitcoin::AddressType;
+    if matches!(address.address_type(), None | Some(AddressType::P2a)) {
+        return Err(CoreError::InvalidInput {
+            kind: "address",
+            detail: "this address is not tied to any key: outputs sent to it can be spent by \
+                     anyone, so it cannot be watched as a wallet"
+                .to_owned(),
+        });
+    }
+    let canonical = address.to_string();
     Ok(ParsedInput {
         kind: RecognizedKind::Address,
         networks,
@@ -3044,6 +3057,29 @@ mod tests {
         check_stored_pair(&raw(XPUB, 0), &raw(XPUB, 1)).unwrap();
         assert!(check_stored_pair(&raw(XPUB, 0), &raw(XPUB_C, 1)).is_err());
         assert!(check_pair(&raw(XPUB, 0), &raw(XPUB, 1)).is_err());
+    }
+
+    /// An address that pays no key nor script anyone holds is refused at
+    /// adding; a taproot address, a witness version 1 program of 32
+    /// bytes, still reads.
+    #[test]
+    fn an_address_tied_to_no_key_is_refused() {
+        use bdk_wallet::bitcoin::{Address, KnownHrp, WitnessProgram, WitnessVersion};
+        let address = |version: WitnessVersion, len: usize| {
+            let program = WitnessProgram::new(version, &vec![7u8; len]).unwrap();
+            Address::from_witness_program(program, KnownHrp::Mainnet).to_string()
+        };
+        for input in [
+            address(WitnessVersion::V1, 20),
+            address(WitnessVersion::V2, 32),
+            address(WitnessVersion::V16, 2),
+            "bc1pfeessrawgf".to_owned(),
+        ] {
+            let error = parse_input(&input).unwrap_err().to_string();
+            assert!(error.contains("not tied to any key"), "{input}: {error}");
+        }
+        let taproot = parse_input(&address(WitnessVersion::V1, 32)).unwrap();
+        assert_eq!(taproot.kind, RecognizedKind::Address);
     }
 
     /// A pair whose receive descriptor ranges over addresses takes a
