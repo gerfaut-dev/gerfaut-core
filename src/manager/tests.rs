@@ -57,6 +57,7 @@ async fn private_keys_never_reach_the_vault() {
                 created_at: 1_755_000_000,
                 live_pinned: false,
                 icon: WalletIcon::default(),
+                last_receive_index: None,
             }],
             backends: None,
             electrum_certs: None,

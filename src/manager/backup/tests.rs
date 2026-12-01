@@ -31,6 +31,7 @@ async fn the_preview_names_what_the_settings_would_apply() {
         created_at: 1_755_000_000,
         live_pinned: false,
         icon: WalletIcon::default(),
+        last_receive_index: None,
     };
     let with_settings = BackupPayload {
         version: BACKUP_VERSION,
@@ -83,19 +84,24 @@ async fn the_preview_names_what_the_settings_would_apply() {
             BackupBackendPreview {
                 network: Network::Mainnet,
                 backend: "node.example.org".to_owned(),
+                cleartext: false,
             },
             BackupBackendPreview {
                 network: Network::Signet,
                 backend: "127.0.0.1".to_owned(),
+                cleartext: false,
             },
         ]
     );
     assert_eq!(preview.electrum_hosts, vec!["127.0.0.1:1".to_owned()]);
+    assert_eq!(preview.gap_limit, Some(30));
     // What the restore screen receives says it all, and never the
     // credentials a URL may carry.
     let json = serde_json::to_string(&preview).unwrap();
     assert!(
-        json.contains(r#""backends":[{"network":"mainnet","backend":"node.example.org"}"#),
+        json.contains(
+            r#""backends":[{"network":"mainnet","backend":"node.example.org","cleartext":false}"#
+        ),
         "{json}"
     );
     assert!(
@@ -118,6 +124,330 @@ async fn the_preview_names_what_the_settings_would_apply() {
     assert!(!preview.has_settings);
     assert!(preview.backends.is_empty());
     assert!(preview.electrum_hosts.is_empty());
+    assert_eq!(preview.gap_limit, None);
+}
+
+/// The host alone reads the same in the clear and over TLS: the
+/// preview says which servers the settings would read in the clear,
+/// and the gap limit they would put in place, bounded as the restore
+/// bounds it.
+#[tokio::test]
+async fn the_preview_says_a_server_is_in_the_clear_and_the_gap_limit_applied() {
+    let payload = BackupPayload {
+        gap_limit: Some(5_000),
+        ..settings_only(
+            vec![
+                (Network::Mainnet, electrum("ssl://node.example:50002")),
+                (Network::Signet, electrum("tcp://node.example:50001")),
+                (
+                    Network::Testnet4,
+                    BackendConfig::CustomEsplora {
+                        url: "http://node.example/api".to_owned(),
+                        own_node: false,
+                    },
+                ),
+            ],
+            Vec::new(),
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
+    let preview = manager
+        .preview_backup(&text, BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    let cleartext: Vec<(Network, &str, bool)> = preview
+        .backends
+        .iter()
+        .map(|b| (b.network, b.backend.as_str(), b.cleartext))
+        .collect();
+    assert_eq!(
+        cleartext,
+        vec![
+            (Network::Mainnet, "node.example", false),
+            (Network::Signet, "node.example", true),
+            (Network::Testnet4, "node.example", true),
+        ]
+    );
+    assert_eq!(preview.gap_limit, Some(MAX_GAP_LIMIT));
+
+    manager
+        .import_backup(&text, BACKUP_PASSWORD, &APPLY)
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.settings().await.gap_limit,
+        MAX_GAP_LIMIT,
+        "the preview showed what the restore applied"
+    );
+}
+
+/// Address 5 handed out on the device that wrote the backup is not
+/// offered as new on the device that restores it: the restored wallet
+/// has every receive address up to it revealed, and the first one past
+/// them is the next nobody was given.
+#[tokio::test]
+async fn a_restored_wallet_keeps_the_addresses_handed_out_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = manager(dir.path().join("writer").as_path()).await;
+    let parsed = parse_input(&format!("wpkh({TPUB}/0/*)")).unwrap();
+    let meta = writer
+        .add_wallet("Spending", &parsed, Network::Signet)
+        .await
+        .unwrap();
+    writer.reveal_receive_address(&meta.id, 5).await.unwrap();
+    let bundle = writer
+        .export_backup(&BackupOptions::default(), BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    let opened = backup::open(
+        &backup::decode_source(&bundle.data).unwrap(),
+        BACKUP_PASSWORD,
+    )
+    .unwrap();
+    assert_eq!(opened.wallets[0].last_receive_index, Some(5));
+    // The name every later version reads it back by.
+    assert!(
+        serde_json::to_string(&opened.wallets[0])
+            .unwrap()
+            .contains(r#""last_receive_index":5"#)
+    );
+
+    let reader = manager(dir.path().join("reader").as_path()).await;
+    let report = reader
+        .import_backup(&bundle.data, BACKUP_PASSWORD, &ImportChoices::default())
+        .await
+        .unwrap();
+    let restored = &report.added[0].id;
+    let entries = reader.receive_addresses(restored, 10).await.unwrap();
+    let revealed: Vec<(u32, bool)> = entries.iter().map(|e| (e.index, e.revealed)).collect();
+    assert_eq!(
+        revealed.iter().find(|(_, revealed)| !revealed),
+        Some(&(6, false)),
+        "{revealed:?}"
+    );
+    assert!(revealed.contains(&(5, true)), "{revealed:?}");
+    // Kept on disk, not only in the engine of this session.
+    drop(reader);
+    let reader = manager(dir.path().join("reader").as_path()).await;
+    let entries = reader.receive_addresses(restored, 10).await.unwrap();
+    assert!(
+        entries.iter().any(|e| e.index == 5 && e.revealed),
+        "{entries:?}"
+    );
+}
+
+/// A vault that watches "Behind" (address 2 handed out) and "Ahead"
+/// (address 30), and a backup from another device that holds both, with
+/// "Behind" twice (4 and 9) and "Ahead" at 7, then a wallet the vault
+/// does not watch, "Other", last: the backup's index 3, the one the apps
+/// ask for, since they never offer a wallet already watched.
+async fn watched_and_further_backup(dir: &std::path::Path) -> (WalletManager, String, String) {
+    let other = manager(dir.join("other").as_path()).await;
+    other
+        .add_wallet(
+            "Other",
+            &parse_input(&format!("wpkh({TPUB}/2/*)")).unwrap(),
+            Network::Signet,
+        )
+        .await
+        .unwrap();
+    let theirs = backup::open(
+        &backup::decode_source(
+            &other
+                .export_backup(&BackupOptions::default(), BACKUP_PASSWORD)
+                .await
+                .unwrap()
+                .data,
+        )
+        .unwrap(),
+        BACKUP_PASSWORD,
+    )
+    .unwrap();
+
+    let manager = manager(dir.join("vault").as_path()).await;
+    let behind = manager
+        .add_wallet(
+            "Behind",
+            &parse_input(&format!("wpkh({TPUB}/0/*)")).unwrap(),
+            Network::Signet,
+        )
+        .await
+        .unwrap();
+    let ahead = manager
+        .add_wallet(
+            "Ahead",
+            &parse_input(&format!("wpkh({TPUB}/1/*)")).unwrap(),
+            Network::Signet,
+        )
+        .await
+        .unwrap();
+    manager.reveal_receive_address(&behind.id, 2).await.unwrap();
+    manager.reveal_receive_address(&ahead.id, 30).await.unwrap();
+
+    // The same wallets, as another device's backup of them holds them.
+    let mine = backup::open(
+        &backup::decode_source(
+            &manager
+                .export_backup(&BackupOptions::default(), BACKUP_PASSWORD)
+                .await
+                .unwrap()
+                .data,
+        )
+        .unwrap(),
+        BACKUP_PASSWORD,
+    )
+    .unwrap();
+    let copy = |at: usize, last: u32| BackupWallet {
+        last_receive_index: Some(last),
+        ..mine.wallets[at].clone()
+    };
+    let payload = BackupPayload {
+        wallets: vec![
+            copy(0, 4),
+            copy(0, 9),
+            copy(1, 7),
+            theirs.wallets[0].clone(),
+        ],
+        ..mine.clone()
+    };
+    let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
+    (manager, text, behind.id)
+}
+
+/// How far each wallet of `manager` handed out receive addresses, by
+/// name, as its own backup says.
+async fn handed_out(manager: &WalletManager) -> Vec<(String, Option<u32>)> {
+    let bundle = manager
+        .export_backup(&BackupOptions::default(), BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    backup::open(
+        &backup::decode_source(&bundle.data).unwrap(),
+        BACKUP_PASSWORD,
+    )
+    .unwrap()
+    .wallets
+    .into_iter()
+    .map(|w| (w.name, w.last_receive_index))
+    .collect()
+}
+
+/// The device that restores may watch a wallet of the backup already: it
+/// is skipped, never offered, and still brought up to the addresses the
+/// other device handed out, never back below its own. Of two copies of
+/// one wallet in a backup, the one that went further counts.
+#[tokio::test]
+async fn a_watched_wallet_catches_up_with_the_backup_and_never_goes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, text, _) = watched_and_further_backup(dir.path()).await;
+    let only_other = ImportChoices {
+        indexes: Some(vec![3]),
+        ..ImportChoices::default()
+    };
+    let report = manager
+        .import_backup(&text, BACKUP_PASSWORD, &only_other)
+        .await
+        .unwrap();
+    assert_eq!(report.added.len(), 1);
+    assert_eq!(report.skipped, 3);
+
+    // As far as each wallet went, read back from a fresh open of the vault.
+    drop(manager);
+    let manager = crate::manager::tests::support::manager(dir.path().join("vault").as_path()).await;
+    assert_eq!(
+        handed_out(&manager).await,
+        vec![
+            ("Behind".to_owned(), Some(9)),
+            ("Ahead".to_owned(), Some(30)),
+            ("Other".to_owned(), None),
+        ]
+    );
+}
+
+/// A restore whose save fails catches nothing up: the watched wallet
+/// offers the addresses it offered before, in this session and the next.
+#[tokio::test]
+async fn a_failed_restore_leaves_a_watched_wallet_where_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, text, behind) = watched_and_further_backup(dir.path()).await;
+    manager.state.lock().await.vault.fail_saves(true);
+    manager
+        .import_backup(&text, BACKUP_PASSWORD, &ImportChoices::default())
+        .await
+        .unwrap_err();
+    let first_unrevealed = |entries: Vec<crate::wallet::snapshot::AddressEntry>| {
+        entries.into_iter().find(|e| !e.revealed).map(|e| e.index)
+    };
+    assert_eq!(
+        first_unrevealed(manager.receive_addresses(&behind, 10).await.unwrap()),
+        Some(3)
+    );
+    manager.state.lock().await.vault.fail_saves(false);
+    drop(manager);
+    let manager = crate::manager::tests::support::manager(dir.path().join("vault").as_path()).await;
+    assert_eq!(
+        first_unrevealed(manager.receive_addresses(&behind, 10).await.unwrap()),
+        Some(3)
+    );
+}
+
+/// A backup that says nothing of the addresses handed out, as one
+/// written before the field, restores the wallet from its first
+/// address; one that claims an index past any real use reveals no
+/// further than the bound.
+#[tokio::test]
+async fn a_restore_reveals_nothing_unsaid_and_never_past_the_bound() {
+    let unsaid = signet_wallet("Unsaid", 0);
+    let mut huge = signet_wallet("Huge", 1);
+    huge.last_receive_index = Some(u32::MAX);
+    let payload = BackupPayload {
+        version: BACKUP_VERSION,
+        created_at: 1_756_000_000,
+        wallets: vec![unsaid, huge],
+        backends: None,
+        electrum_certs: None,
+        gap_limit: None,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
+    let report = manager
+        .import_backup(&text, BACKUP_PASSWORD, &ImportChoices::default())
+        .await
+        .unwrap();
+    let unsaid = manager
+        .receive_addresses(&report.added[0].id, 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        unsaid.iter().find(|e| !e.revealed).map(|e| e.index),
+        Some(0),
+        "{unsaid:?}"
+    );
+    // How far each wallet went, as a backup of this vault says it.
+    let bundle = manager
+        .export_backup(&BackupOptions::default(), BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    let again = backup::open(
+        &backup::decode_source(&bundle.data).unwrap(),
+        BACKUP_PASSWORD,
+    )
+    .unwrap();
+    let went: Vec<(&str, Option<u32>)> = again
+        .wallets
+        .iter()
+        .map(|w| (w.name.as_str(), w.last_receive_index))
+        .collect();
+    assert_eq!(
+        went,
+        vec![
+            ("Unsaid", Some(0)),
+            ("Huge", Some(MAX_RESTORED_RECEIVE_INDEX))
+        ]
+    );
 }
 
 /// A backup carries addresses as the vault that wrote it held
@@ -182,10 +512,12 @@ async fn a_restored_backend_is_stored_canonical_or_left_out() {
             BackupBackendPreview {
                 network: Network::Mainnet,
                 backend: "esplora.example.org".to_owned(),
+                cleartext: false,
             },
             BackupBackendPreview {
                 network: Network::Testnet4,
                 backend: "mempool.emzy.de".to_owned(),
+                cleartext: false,
             },
         ]
     );
@@ -552,6 +884,7 @@ async fn a_backup_wallet_the_parser_would_refuse_is_left_out() {
         created_at: 1_755_000_000,
         live_pinned: false,
         icon: WalletIcon::default(),
+        last_receive_index: None,
     };
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
@@ -728,6 +1061,7 @@ async fn a_backup_pairing_two_wallets_is_not_restored() {
         created_at: 1_755_000_000,
         live_pinned: false,
         icon: WalletIcon::default(),
+        last_receive_index: None,
     };
     let payload = BackupPayload {
         version: BACKUP_VERSION,
@@ -856,6 +1190,7 @@ async fn a_backup_hiding_another_wallet_in_a_raw_hash_is_not_restored() {
             created_at: 1_755_000_000,
             live_pinned: false,
             icon: WalletIcon::default(),
+            last_receive_index: None,
         }],
         backends: None,
         electrum_certs: None,
@@ -998,6 +1333,7 @@ async fn a_backup_wallet_without_a_name_is_left_out() {
         created_at: 1_755_000_000,
         live_pinned: false,
         icon: WalletIcon::default(),
+        last_receive_index: None,
     };
     let payload = BackupPayload {
         version: BACKUP_VERSION,
@@ -1241,6 +1577,7 @@ fn signet_wallet(name: &str, branch: u32) -> BackupWallet {
         created_at: 1_755_000_000,
         live_pinned: false,
         icon: WalletIcon::default(),
+        last_receive_index: None,
     }
 }
 

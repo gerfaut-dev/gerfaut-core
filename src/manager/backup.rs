@@ -1,7 +1,9 @@
 //! Backups: sealing wallets and settings under a password, reading a
 //! backup before anything changes, and restoring what the user picks.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use bdk_wallet::KeychainKind;
 
 use crate::backup::{
     self, BACKUP_VERSION, BackupBackendPreview, BackupBundle, BackupOptions, BackupPayload,
@@ -17,7 +19,8 @@ use crate::wallet::meta::{MAX_GAP_LIMIT, MIN_GAP_LIMIT, WalletKind};
 
 use super::wallets::clean_name;
 use super::{
-    WalletManager, check_material, engine_for, find_record, find_watched, fresh_meta, record_with,
+    WalletManager, check_material, engine_for, ensure_engine, find_record, find_record_mut,
+    find_watched, fresh_meta, record_with,
 };
 
 impl WalletManager {
@@ -31,26 +34,34 @@ impl WalletManager {
         password: &str,
     ) -> CoreResult<BackupBundle> {
         let payload = {
-            let state = self.state.lock().await;
-            let settings = &state.payload.settings;
+            let mut state = self.state.lock().await;
             let chosen = match &options.wallet_ids {
                 Some(ids) => {
                     for id in ids {
                         find_record(&state.payload, id)?;
                     }
-                    Some(ids.iter().map(String::as_str).collect::<HashSet<_>>())
+                    Some(ids.iter().cloned().collect::<HashSet<_>>())
                 }
                 None => None,
             };
+            let is_chosen = |id: &String| chosen.as_ref().is_none_or(|chosen| chosen.contains(id));
+            let ids: Vec<String> = state
+                .payload
+                .wallets
+                .iter()
+                .map(|record| record.meta.id.clone())
+                .filter(is_chosen)
+                .collect();
+            let handed_out: HashMap<String, u32> = ids
+                .into_iter()
+                .filter_map(|id| Some((id.clone(), last_receive_index(&mut state, &id)?)))
+                .collect();
+            let settings = &state.payload.settings;
             let wallets = state
                 .payload
                 .wallets
                 .iter()
-                .filter(|record| {
-                    chosen
-                        .as_ref()
-                        .is_none_or(|ids| ids.contains(record.meta.id.as_str()))
-                })
+                .filter(|record| is_chosen(&record.meta.id))
                 .map(|record| BackupWallet {
                     name: record.meta.name.clone(),
                     network: record.meta.network,
@@ -61,6 +72,7 @@ impl WalletManager {
                     created_at: record.meta.created_at,
                     live_pinned: record.meta.live_pinned,
                     icon: record.meta.icon,
+                    last_receive_index: handed_out.get(&record.meta.id).copied(),
                 })
                 .collect();
             BackupPayload {
@@ -105,9 +117,11 @@ impl WalletManager {
                 .map(|(network, config)| BackupBackendPreview {
                     network: *network,
                     backend: config.label(*network),
+                    cleartext: config.is_cleartext(),
                 })
                 .collect(),
             electrum_hosts: plan.certs.into_keys().collect(),
+            gap_limit: restored_gap_limit(&payload),
             wallets: plan
                 .wallets
                 .into_iter()
@@ -131,8 +145,11 @@ impl WalletManager {
 
     /// Restores the chosen wallets (all by default) as new records, the
     /// way [`Self::add_wallet`] creates them, keeping their names and
-    /// labels; a wallet already watched is skipped, never duplicated or
-    /// overwritten. The settings the backup carries are applied only
+    /// labels, with the receive addresses the backup's device handed out
+    /// revealed ([`reveal_handed_out`]); a wallet already watched is
+    /// skipped, never duplicated or overwritten, but its receive addresses
+    /// are brought up to those the backup handed out, never back. The
+    /// settings the backup carries are applied only
     /// when asked: backends replace the ones present for the same
     /// networks, the certificates accepted for the servers in service
     /// afterwards are added but never replaced (a fingerprint that
@@ -175,10 +192,9 @@ impl WalletManager {
             let mut state = self.state.lock().await;
             // Restored wallets take the gap limit in force once the settings
             // are applied.
-            let gap_limit = match payload.gap_limit.filter(|_| settings_applied) {
-                Some(gap_limit) => gap_limit.clamp(MIN_GAP_LIMIT, MAX_GAP_LIMIT),
-                None => state.payload.settings.gap_limit,
-            };
+            let gap_limit = restored_gap_limit(&payload)
+                .filter(|_| settings_applied)
+                .unwrap_or(state.payload.settings.gap_limit);
 
             let plan = plan_restore(&state.payload, &payload, chosen.iter().copied());
 
@@ -198,7 +214,13 @@ impl WalletManager {
                 let name = wallet.name.trim();
                 match fate {
                     Fate::Watched => skipped += 1,
-                    Fate::Restored(engine) => {
+                    Fate::Restored(mut engine) => {
+                        if let (Some(engine), Some(last)) = (
+                            engine.as_deref_mut(),
+                            furthest_handed_out(&payload, wallet),
+                        ) {
+                            reveal_handed_out(engine, last);
+                        }
                         let mut meta = fresh_meta(
                             name,
                             wallet.network,
@@ -221,12 +243,46 @@ impl WalletManager {
                 }
             }
 
+            // Wallets of the vault the backup says went further are brought
+            // up to the addresses handed out on the other side, whichever
+            // wallets were chosen: the apps never offer one already
+            // watched. What revealing staged on their engines is stored
+            // with the rest below. Revealing only ever moves forward: a
+            // wallet that went further here keeps its own addresses.
+            let caught_up = watched_handed_out(&state.payload, &payload);
+            let mut caught_up_sets = Vec::with_capacity(caught_up.len());
+            for (id, last) in caught_up {
+                match ensure_engine(&mut state, &id) {
+                    Ok(engine) => {
+                        reveal_handed_out(engine, last);
+                        if let Some(staged) = engine.take_staged() {
+                            caught_up_sets.push((id, staged));
+                        }
+                    }
+                    // A wallet whose engine no longer loads is skipped as
+                    // it always was: the restore of the others goes on.
+                    Err(error) => log::warn!(
+                        "a watched wallet could not take the addresses its backup handed out: {error}"
+                    ),
+                }
+            }
+            let caught_up_ids: Vec<String> =
+                caught_up_sets.iter().map(|(id, _)| id.clone()).collect();
+
             // The vault changes as a whole or not at all, and the engines
             // are kept only once it has: a save that fails must not leave
             // wallets on screen that the disk never received.
             let mut added = Vec::with_capacity(pending.len());
             let mut engines = Vec::new();
-            state.commit(|next| {
+            let saved = state.commit(|next| {
+                for (id, staged) in caught_up_sets {
+                    use bdk_wallet::chain::Merge;
+                    let record = find_record_mut(next, &id)?;
+                    match &mut record.changeset {
+                        Some(aggregate) => aggregate.merge(staged),
+                        None => record.changeset = Some(staged),
+                    }
+                }
                 if settings_applied {
                     let settings = &mut next.settings;
                     settings.backends.extend(plan.backends);
@@ -242,7 +298,15 @@ impl WalletManager {
                     next.wallets.push(record);
                 }
                 Ok(())
-            })?;
+            });
+            if let Err(error) = saved {
+                // Their engines revealed what the disk never received:
+                // dropped, they load again from what it holds.
+                for id in &caught_up_ids {
+                    state.engines.remove(id);
+                }
+                return Err(error);
+            }
             state.engines.extend(engines);
             Ok(ImportReport {
                 added,
@@ -477,6 +541,90 @@ fn is_refusal(error: &CoreError) -> bool {
             | CoreError::PrivateMaterialRejected
             | CoreError::NetworkMismatch { .. }
     )
+}
+
+/// The highest receive index a restore reveals. The receive page hands
+/// out addresses one at a time, so a real wallet stays far below; past
+/// it, a crafted backup would only make the restore derive, and every
+/// sync after it read, scripts nobody was given.
+const MAX_RESTORED_RECEIVE_INDEX: u32 = 10_000;
+
+/// The gap limit applying the backup's settings puts in place, bounded
+/// like [`WalletManager::set_gap_limit`]: what the preview shows and
+/// the restore applies. `None` when the backup carries none.
+fn restored_gap_limit(payload: &BackupPayload) -> Option<u32> {
+    payload
+        .gap_limit
+        .map(|gap_limit| gap_limit.clamp(MIN_GAP_LIMIT, MAX_GAP_LIMIT))
+}
+
+/// The index of the last receive address a wallet revealed on this
+/// device, for its backup. `None` for a single address, for a wallet
+/// that revealed none, and for one whose engine no longer loads: a
+/// wallet that cannot say how far it went must not keep the others
+/// from being backed up, and restores from its first address, as a
+/// backup written before the field did.
+fn last_receive_index(state: &mut super::ManagerState, id: &str) -> Option<u32> {
+    let record = find_record(&state.payload, id).ok()?;
+    if !matches!(record.meta.kind, WalletKind::Descriptors { .. }) {
+        return None;
+    }
+    match ensure_engine(state, id) {
+        Ok(engine) => engine.derivation_index(KeychainKind::External),
+        Err(error) => {
+            log::warn!("a wallet's handed-out addresses were left out of its backup: {error}");
+            None
+        }
+    }
+}
+
+/// The furthest receive index any copy of `wallet` in the backup handed
+/// out: a backup may hold one wallet twice, and only one copy is
+/// restored, whichever were chosen.
+fn furthest_handed_out(payload: &BackupPayload, wallet: &BackupWallet) -> Option<u32> {
+    payload
+        .wallets
+        .iter()
+        .filter(|copy| copy.network == wallet.network && copy.kind == wallet.kind)
+        .filter_map(|copy| copy.last_receive_index)
+        .max()
+}
+
+/// The descriptor wallets of the vault that `payload` holds too, by id,
+/// with the furthest receive address any of its copies says was handed
+/// out ([`furthest_handed_out`]). A wallet with a single address has
+/// nothing to catch up.
+fn watched_handed_out(vault: &VaultPayload, payload: &BackupPayload) -> Vec<(String, u32)> {
+    let mut found: Vec<(String, u32)> = Vec::new();
+    for wallet in &payload.wallets {
+        let Some(last) = wallet.last_receive_index else {
+            continue;
+        };
+        let Some(record) = find_watched(vault, wallet.network, &wallet.kind) else {
+            continue;
+        };
+        if !matches!(record.meta.kind, WalletKind::Descriptors { .. }) {
+            continue;
+        }
+        match found.iter_mut().find(|(id, _)| *id == record.meta.id) {
+            Some((_, furthest)) => *furthest = (*furthest).max(last),
+            None => found.push((record.meta.id.clone(), last)),
+        }
+    }
+    found
+}
+
+/// Reveals the receive addresses of a restored wallet up to `last`, the
+/// last one the device that wrote the backup had revealed, bounded by
+/// [`MAX_RESTORED_RECEIVE_INDEX`]: "New address" then passes them over
+/// here as it did there. A descriptor with no wildcard has one address,
+/// and reveals only it. The engine stages what it revealed, and the
+/// restore stores it with the wallet.
+fn reveal_handed_out(engine: &mut bdk_wallet::Wallet, last: u32) {
+    // Revealed as soon as it is called: the addresses it yields are not
+    // needed.
+    let _ =
+        engine.reveal_addresses_to(KeychainKind::External, last.min(MAX_RESTORED_RECEIVE_INDEX));
 }
 
 /// What the import screen would have recognized a restored wallet as:
