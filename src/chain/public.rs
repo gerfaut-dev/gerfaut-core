@@ -355,18 +355,13 @@ const ONION_MAINNET: &[Onion] = &[
     },
 ];
 
-const ONION_SIGNET: &[Onion] = &[
-    Onion {
-        operator: "mempool.space",
-        protocol: Esplora,
-        url: "http://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion/signet/api",
-    },
-    Onion {
-        operator: "mempool.space",
-        protocol: Electrum,
-        url: "tcp://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion:60602",
-    },
-];
+/// Signet and testnet4: mempool.space alone publishes an onion for
+/// them, and no Electrum server answers at one.
+const ONION_SIGNET: &[Onion] = &[Onion {
+    operator: "mempool.space",
+    protocol: Esplora,
+    url: "http://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion/signet/api",
+}];
 
 const ONION_TESTNET4: &[Onion] = &[Onion {
     operator: "mempool.space",
@@ -559,18 +554,11 @@ mod tests {
         );
         assert_eq!(
             listed(Network::Signet),
-            [
-                (
-                    "mempool.space",
-                    Esplora,
-                    "http://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion/signet/api"
-                ),
-                (
-                    "mempool.space",
-                    Electrum,
-                    "tcp://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion:60602"
-                ),
-            ]
+            [(
+                "mempool.space",
+                Esplora,
+                "http://mempoolhqx4isw62xs7abwphsq7ldayuidyx2v2oethdhhj6mlo2r6ad.onion/signet/api"
+            )]
         );
         assert_eq!(
             listed(Network::Testnet4),
@@ -625,6 +613,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Reaches every onion of the catalogue through the built-in Tor,
+    /// the way a test of the backend does: an Esplora instance its
+    /// genesis block and the height of its tip, an Electrum server its
+    /// version, genesis block and tip header, each of its own network.
+    /// Each gets a second try. Run on a machine before a release, never
+    /// in CI: an onion that stays silent leaves the catalogue.
+    #[cfg(feature = "embedded-tor")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "bootstraps Tor and talks to every onion of the catalogue"]
+    async fn every_onion_answers_through_tor() {
+        use crate::chain::{BackendCheck, Endpoint, electrum::Target};
+        let dir = tempfile::tempdir().unwrap();
+        let settings = crate::chain::tor::TorSettings {
+            mode: crate::chain::tor::TorMode::Embedded,
+            socks_proxy: None,
+        };
+        let proxy = crate::chain::tor::resolve(&settings, dir.path())
+            .await
+            .unwrap()
+            .proxy();
+        let mut silent = Vec::new();
+        for network in Network::ALL {
+            for onion in onions(network) {
+                let endpoint = match onion.protocol {
+                    Esplora => Endpoint::Esplora(onion.url.to_owned()),
+                    Electrum => Endpoint::Electrum(Target::new(onion.url, None)),
+                };
+                let mut reached = false;
+                for attempt in 1..=2 {
+                    let checked =
+                        crate::chain::check::check(&[endpoint.clone()], network, Some(&proxy))
+                            .await;
+                    eprintln!("{network} {} (try {attempt}): {checked:?}", onion.url);
+                    if matches!(checked, BackendCheck::Reached { .. }) {
+                        reached = true;
+                        break;
+                    }
+                }
+                if !reached {
+                    silent.push(format!("{network} {}", onion.url));
+                }
+            }
+        }
+        assert!(silent.is_empty(), "silent: {silent:?}");
     }
 
     /// Cross-checks the catalogue against the live network: every
