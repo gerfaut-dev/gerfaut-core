@@ -247,6 +247,7 @@ async fn a_backend_and_its_certificate_are_stored_together_or_not_at_all() {
         (
             BackendConfig::Public {
                 server: Some("mempool.space".to_owned()),
+                tor: false,
             },
             "ssl://mempool.space:60602",
             fingerprint("BB"),
@@ -257,13 +258,17 @@ async fn a_backend_and_its_certificate_are_stored_together_or_not_at_all() {
         (
             BackendConfig::Public {
                 server: Some("electrum:nowhere".to_owned()),
+                tor: false,
             },
             "ssl://mempool.space:60602",
             fingerprint("BB"),
             "not for the Electrum server of this backend",
         ),
         (
-            BackendConfig::Public { server: None },
+            BackendConfig::Public {
+                server: None,
+                tor: false,
+            },
             "ssl://mempool.space:60602",
             fingerprint("BB"),
             "not for the Electrum server of this backend",
@@ -324,6 +329,7 @@ async fn a_backend_and_its_certificate_are_stored_together_or_not_at_all() {
             Network::Signet,
             BackendConfig::Public {
                 server: Some("electrum:mempool.space".to_owned()),
+                tor: false,
             },
             "ssl://mempool.space:60602",
             &fingerprint("CC"),
@@ -334,7 +340,8 @@ async fn a_backend_and_its_certificate_are_stored_together_or_not_at_all() {
     assert_eq!(
         settings.backend_for(Network::Signet),
         BackendConfig::Public {
-            server: Some("electrum:mempool.space".to_owned())
+            server: Some("electrum:mempool.space".to_owned()),
+            tor: false,
         }
     );
     assert_eq!(
@@ -514,6 +521,90 @@ async fn tor_settings_are_checked_and_persisted() {
             mode: TorMode::System,
             socks_proxy: None
         }
+    );
+}
+
+/// The automatic backend through Tor with no Tor to go through: the
+/// sync fails as Tor's, and the rotation in the clear is never asked,
+/// whatever it would have answered. What is not a sync goes through
+/// Tor too.
+#[tokio::test]
+async fn the_automatic_backend_through_tor_never_falls_back_to_the_clear() {
+    let clear = crate::testkit::FakeMempool::start(false, 0).await;
+    let _stand_in = crate::chain::public::stand_in(&[format!("http://{}/api", clear.address)], &[]);
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let parsed = parse_input(MULTIPATH).unwrap();
+    let meta = manager
+        .add_wallet("Over Tor", &parsed, Network::Signet)
+        .await
+        .unwrap();
+    manager
+        .set_backend(
+            Network::Signet,
+            BackendConfig::Public {
+                server: None,
+                tor: true,
+            },
+        )
+        .await
+        .unwrap();
+    manager
+        .set_tor_settings(TorSettings {
+            mode: TorMode::System,
+            socks_proxy: Some(closed_port().await),
+        })
+        .await
+        .unwrap();
+
+    let error = manager.sync_wallet(&meta.id).await.unwrap_err();
+    assert!(matches!(error, CoreError::Tor(_)), "{error}");
+    assert!(manager.uses_tor().await);
+    assert!(
+        clear.state.lock().unwrap().paths.is_empty(),
+        "the clear rotation was asked"
+    );
+}
+
+/// The automatic backend through Tor is turned on only where an
+/// operator publishes an onion, and says what it reaches by its onion
+/// host, never a host in the clear.
+#[tokio::test]
+async fn the_automatic_backend_through_tor_exists_only_with_an_onion() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let over_tor = BackendConfig::Public {
+        server: None,
+        tor: true,
+    };
+    let refusal = manager
+        .set_backend(Network::Regtest, over_tor.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        "invalid backend: no public server over Tor on regtest"
+    );
+    assert!(
+        !manager
+            .settings()
+            .await
+            .backends
+            .contains_key(&Network::Regtest)
+    );
+
+    manager
+        .set_backend(Network::Mainnet, over_tor.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.settings().await.backends[&Network::Mainnet],
+        over_tor
+    );
+    let label = over_tor.label(Network::Mainnet);
+    assert!(
+        crate::chain::is_onion(&format!("http://{label}/")),
+        "{label}"
     );
 }
 
@@ -847,7 +938,10 @@ async fn a_secret_typed_as_a_host_is_refused_by_every_call() {
     let settings = manager.settings().await;
     assert_eq!(
         settings.backend_for(Network::Signet),
-        BackendConfig::Public { server: None }
+        BackendConfig::Public {
+            server: None,
+            tor: false,
+        }
     );
     assert!(settings.electrum_certs.is_empty());
 }
@@ -978,6 +1072,7 @@ async fn the_settings_name_a_chosen_server_no_longer_offered() {
     let manager = manager(dir.path()).await;
     let chosen = |id: &str| BackendConfig::Public {
         server: Some(id.to_owned()),
+        tor: false,
     };
     manager
         .set_backend(Network::Mainnet, chosen("electrum:frigate.2140.dev"))

@@ -54,6 +54,14 @@ pub enum BackendConfig {
     Public {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server: Option<String>,
+        /// Whether the automatic rotation is reached through Tor, at the
+        /// onion addresses its operators publish ([`public::onion_rotation`]),
+        /// never in the clear. Only without a chosen server
+        /// ([`Self::canonical`]). Off unless set, and left out of the
+        /// stored form while off, so a vault or a backup written before
+        /// it existed reads and writes back the same.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tor: bool,
     },
     /// The user's own Esplora-compatible HTTP endpoint.
     CustomEsplora {
@@ -74,7 +82,10 @@ pub enum BackendConfig {
 
 impl Default for BackendConfig {
     fn default() -> Self {
-        BackendConfig::Public { server: None }
+        BackendConfig::Public {
+            server: None,
+            tor: false,
+        }
     }
 }
 
@@ -83,7 +94,16 @@ impl BackendConfig {
     /// the host, never a full URL with potential credentials.
     pub fn label(&self, network: Network) -> String {
         match self {
-            BackendConfig::Public { server } => server
+            // Through Tor, the onion first tried: never a host in the
+            // clear, which nothing of it reaches.
+            BackendConfig::Public {
+                server: None,
+                tor: true,
+            } => public::onion_rotation(network)
+                .first()
+                .and_then(|url| host_of(url))
+                .unwrap_or_else(|| "public esplora over tor".to_owned()),
+            BackendConfig::Public { server, .. } => server
                 .as_deref()
                 .and_then(|id| public::find(network, id))
                 .map(|entry| entry.label().to_owned())
@@ -106,7 +126,10 @@ impl BackendConfig {
     /// protocol it was told by left out, cut to one line a screen may
     /// show. `None` for any other configuration.
     pub fn retired_server(&self, network: Network) -> Option<String> {
-        let BackendConfig::Public { server: Some(id) } = self else {
+        let BackendConfig::Public {
+            server: Some(id), ..
+        } = self
+        else {
             return None;
         };
         if public::find(network, id).is_some() {
@@ -171,8 +194,39 @@ impl BackendConfig {
                 url: connect::stored_form(Electrum, &url)?,
                 own_node,
             },
+            BackendConfig::Public {
+                server: Some(_),
+                tor: true,
+            } => {
+                return Err(CoreError::InvalidInput {
+                    kind: "backend",
+                    detail: "Tor is only for the automatic public servers".to_owned(),
+                });
+            }
             public @ BackendConfig::Public { .. } => public,
         })
+    }
+
+    /// [`Self::canonical`], and refused on a network where it reaches no
+    /// server: the automatic public servers through Tor exist only where
+    /// their operators publish onion addresses. What the settings store
+    /// and what a restore puts in place both come through here.
+    pub fn canonical_on(self, network: Network) -> CoreResult<Self> {
+        let config = self.canonical()?;
+        if matches!(
+            config,
+            BackendConfig::Public {
+                server: None,
+                tor: true
+            }
+        ) && public::onion_rotation(network).is_empty()
+        {
+            return Err(CoreError::InvalidInput {
+                kind: "backend",
+                detail: format!("no public server over Tor on {network}"),
+            });
+        }
+        Ok(config)
     }
 }
 
@@ -258,6 +312,18 @@ pub(crate) const IMPOSSIBLE_TIP: &str = "the server claims a block height no cha
 /// What a server whose tip is a header without the work of its height is
 /// refused with.
 pub(crate) const UNWORKED_TIP: &str = "the server's tip is a header no one mined";
+
+/// What a server that puts, in place of a block of the wallet, a header
+/// without the work of its height ([`has_proof_of_work`]) is refused
+/// with: below its latest blocks, the block it names there goes into the
+/// wallet's chain as it is.
+pub(crate) const UNWORKED_BLOCK: &str =
+    "the server replaces a block of the wallet with a header no one mined";
+
+/// What an attempt fails with when the server no longer has a block it
+/// named a request before: a reorganisation moved its chain in between.
+/// Not a refusal of the server; the next sync reads the chain again.
+pub(crate) const CHAIN_MOVED: &str = "the server's chain moved while it was read";
 
 /// The tip a server announced over Electrum, `height` and its `header`,
 /// checked as the sync of a descriptor wallet checks it: no higher than
@@ -720,7 +786,9 @@ pub(crate) fn endpoints(
     match config {
         // A chosen operator is the only endpoint: the point of picking
         // one is that no other host sees these addresses.
-        BackendConfig::Public { server: Some(id) } => match public::find(network, id) {
+        BackendConfig::Public {
+            server: Some(id), ..
+        } => match public::find(network, id) {
             Some(entry) => Ok(vec![match entry.protocol() {
                 public::ServerProtocol::Esplora => Endpoint::Esplora(entry.url().to_owned()),
                 public::ServerProtocol::Electrum => Endpoint::Electrum(electrum::Target::new(
@@ -733,7 +801,14 @@ pub(crate) fn endpoints(
             // ([`BackendConfig::retired_server`]).
             None => automatic_endpoints(network),
         },
-        BackendConfig::Public { server: None } => automatic_endpoints(network),
+        BackendConfig::Public {
+            server: None,
+            tor: false,
+        } => automatic_endpoints(network),
+        BackendConfig::Public {
+            server: None,
+            tor: true,
+        } => onion_endpoints(network),
         BackendConfig::CustomEsplora { url, .. } => Ok(vec![Endpoint::Esplora(url.clone())]),
         BackendConfig::CustomElectrum { url, .. } => Ok(vec![Endpoint::Electrum(
             electrum::Target::new(url.clone(), pin_for(certs, url)),
@@ -755,6 +830,29 @@ fn automatic_endpoints(network: Network) -> CoreResult<Vec<Endpoint>> {
         .iter()
         .map(|url| Endpoint::Esplora((*url).to_owned()))
         .collect())
+}
+
+/// The public Esplora rotation through Tor: the onion addresses of its
+/// operators, and nothing in the clear, even when no onion is listed
+/// for the network.
+fn onion_endpoints(network: Network) -> CoreResult<Vec<Endpoint>> {
+    let urls = public::onion_rotation(network);
+    if urls.is_empty() {
+        return Err(CoreError::BackendUnavailable(format!(
+            "no public server over Tor exists for {network}"
+        )));
+    }
+    Ok(urls
+        .iter()
+        .map(|url| Endpoint::Esplora((*url).to_owned()))
+        .collect())
+}
+
+/// The operator of an onion endpoint of the catalogue, which its host
+/// does not tell: see [`public::onion_operator`]. `None` for any other
+/// endpoint.
+pub(crate) fn onion_operator(endpoint: &Endpoint) -> Option<&'static str> {
+    host_of(endpoint.url()).and_then(|host| public::onion_operator(&host))
 }
 
 /// How long a whole sync attempt against one endpoint may take, every
@@ -1189,11 +1287,17 @@ pub(crate) fn send_order(
     };
     endpoints.retain(|endpoint| *endpoint != live);
     let live_host = host_of(live.url());
+    let live_operator = onion_operator(&live);
     let web = endpoints.iter().position(|endpoint| {
         matches!(endpoint, Endpoint::Esplora(_))
-            && live_host
-                .as_deref()
-                .is_some_and(|host| same_operator(host, &endpoint.label()))
+            && match live_operator {
+                // An onion of the catalogue: its operator's onion web
+                // API, which no host would tell.
+                Some(operator) => onion_operator(endpoint) == Some(operator),
+                None => live_host
+                    .as_deref()
+                    .is_some_and(|host| same_operator(host, &endpoint.label())),
+            }
     });
     let web = web.map(|position| endpoints.remove(position));
     let first: Vec<Endpoint> = match (purpose, web) {
@@ -1596,7 +1700,13 @@ mod tests {
         assert!(!esplora("https://node.example/api").is_cleartext());
         assert!(!electrum(&format!("tcp://{ONION}.onion:50001")).is_cleartext());
         assert!(!esplora(&format!("http://{ONION}.onion/api")).is_cleartext());
-        assert!(!BackendConfig::Public { server: None }.is_cleartext());
+        assert!(
+            !BackendConfig::Public {
+                server: None,
+                tor: false,
+            }
+            .is_cleartext()
+        );
         // What makes the public backend never in the clear.
         for network in Network::ALL {
             for server in public::public_servers(network) {
@@ -1775,7 +1885,8 @@ mod tests {
         );
         assert_eq!(
             BackendConfig::Public {
-                server: Some("electrum:electrum.blockstream.info".to_owned())
+                server: Some("electrum:electrum.blockstream.info".to_owned()),
+                tor: false,
             }
             .label(Network::Mainnet),
             "electrum.blockstream.info:50002"
@@ -1795,6 +1906,7 @@ mod tests {
         );
         let chosen = BackendConfig::Public {
             server: Some("blockstream.info".to_owned()),
+            tor: false,
         };
         assert_eq!(
             serde_json::to_string(&chosen).unwrap(),
@@ -1807,6 +1919,49 @@ mod tests {
             .unwrap(),
             chosen
         );
+    }
+
+    /// The automatic backend through Tor shows in the stored form only
+    /// once turned on, and reads back the same; off, it is the shape
+    /// every earlier vault carries.
+    #[test]
+    fn the_tor_switch_is_stored_only_when_on() {
+        let over_tor = BackendConfig::Public {
+            server: None,
+            tor: true,
+        };
+        let stored = r#"{"type":"public_esplora","tor":true}"#;
+        assert_eq!(serde_json::to_string(&over_tor).unwrap(), stored);
+        assert_eq!(
+            serde_json::from_str::<BackendConfig>(stored).unwrap(),
+            over_tor
+        );
+        assert_eq!(over_tor.clone().canonical().unwrap(), over_tor);
+        let off = BackendConfig::Public {
+            server: None,
+            tor: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&off).unwrap(),
+            r#"{"type":"public_esplora"}"#
+        );
+    }
+
+    /// Tor goes with the automatic rotation only: a chosen server
+    /// through Tor is refused, from the settings as from a backup, and
+    /// never reached.
+    #[test]
+    fn a_chosen_server_through_tor_is_refused() {
+        let stored = r#"{"type":"public_esplora","server":"blockstream.info","tor":true}"#;
+        let config: BackendConfig = serde_json::from_str(stored).unwrap();
+        assert!(matches!(
+            config.clone().canonical(),
+            Err(CoreError::InvalidInput {
+                kind: "backend",
+                ..
+            })
+        ));
+        assert!(endpoints(&config, Network::Mainnet, &TrustedCerts::new()).is_err());
     }
 
     /// A custom backend stored before the switch existed reads as a
@@ -1851,6 +2006,7 @@ mod tests {
         let none = TrustedCerts::new();
         let esplora = BackendConfig::Public {
             server: Some("mempool.emzy.de".to_owned()),
+            tor: false,
         };
         assert_eq!(
             endpoints(&esplora, Network::Testnet4, &none).unwrap(),
@@ -1860,6 +2016,7 @@ mod tests {
         );
         let electrum = BackendConfig::Public {
             server: Some("electrum:blackie.c3-soft.com".to_owned()),
+            tor: false,
         };
         assert_eq!(
             endpoints(&electrum, Network::Testnet4, &none).unwrap(),
@@ -1883,6 +2040,7 @@ mod tests {
         let pinned = certs.values().next().cloned();
         let catalogue = BackendConfig::Public {
             server: Some("electrum:blackie.c3-soft.com".to_owned()),
+            tor: false,
         };
         assert_eq!(
             endpoints(&catalogue, Network::Testnet4, &certs).unwrap(),
@@ -1977,6 +2135,7 @@ mod tests {
         for gone in ["gone.example.org", "electrum:frigate.2140.dev"] {
             let retired = BackendConfig::Public {
                 server: Some(gone.to_owned()),
+                tor: false,
             };
             assert_eq!(
                 endpoints(&retired, Network::Mainnet, &none).unwrap(),
@@ -2683,6 +2842,56 @@ mod tests {
             send_order(vec![live.clone()], Some(live.clone()), Purpose::Preview),
             [live]
         );
+    }
+
+    /// Through Tor, the operator of the watch's onion server is the one
+    /// the catalogue names, which no onion host tells: Blockstream's
+    /// onion web API goes with its onion Electrum server, and nothing
+    /// sent leaves the onions.
+    #[test]
+    fn what_is_sent_through_tor_goes_to_the_operator_of_the_watch_first() {
+        let over_tor = BackendConfig::Public {
+            server: None,
+            tor: true,
+        };
+        let rotation = endpoints(&over_tor, Network::Mainnet, &TrustedCerts::new()).unwrap();
+        let live = Endpoint::Electrum(electrum::Target::new(
+            "tcp://btcmxqzlrigojf2sdp6ekwjibucdqifpw34yidjez3x7ecdtbkuzavid.onion:50001",
+            None,
+        ));
+        let web = Endpoint::Esplora(
+            "http://explorerzydxu5ecjrkwceayqybizmpjjznk5izmitf2modhcusuqlid.onion/api".to_owned(),
+        );
+        let preview = send_order(rotation.clone(), Some(live.clone()), Purpose::Preview);
+        assert_eq!(preview[..2], [web.clone(), live.clone()]);
+        let broadcast = send_order(rotation.clone(), Some(live.clone()), Purpose::Broadcast);
+        assert_eq!(broadcast[..2], [live.clone(), web.clone()]);
+        for sent in [preview, broadcast] {
+            assert_eq!(sent.len(), rotation.len() + 1);
+            assert!(sent.iter().all(Endpoint::is_onion), "{sent:?}");
+        }
+    }
+
+    /// The automatic backend through Tor syncs from the onions of its
+    /// operators and from nothing in the clear; where no operator
+    /// publishes one, from nothing at all, never the rotation in the
+    /// clear.
+    #[test]
+    fn the_automatic_backend_through_tor_reaches_onions_only() {
+        let over_tor = BackendConfig::Public {
+            server: None,
+            tor: true,
+        };
+        for network in [Network::Mainnet, Network::Signet, Network::Testnet4] {
+            let reached = endpoints(&over_tor, network, &TrustedCerts::new()).unwrap();
+            assert!(!reached.is_empty(), "{network}");
+            assert!(reached.iter().all(Endpoint::is_onion), "{reached:?}");
+            assert!(needs_tor(&reached));
+        }
+        assert!(matches!(
+            endpoints(&over_tor, Network::Regtest, &TrustedCerts::new()),
+            Err(CoreError::BackendUnavailable(_))
+        ));
     }
 
     /// The node's words for a transaction it already holds, in its

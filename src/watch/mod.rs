@@ -2236,7 +2236,13 @@ pub(crate) fn servers_for(
     let config = &config;
     let mut endpoints = chain::endpoints(&config.backend, config.network, &config.electrum_certs)
         .map_err(|e| e.to_string())?;
-    if config.backend == (BackendConfig::Public { server: None }) {
+    if matches!(
+        config.backend,
+        BackendConfig::Public {
+            server: None,
+            tor: false
+        }
+    ) {
         let operators: Vec<String> = endpoints.iter().map(Endpoint::label).collect();
         let pushing: Vec<(String, Endpoint)> = chain::public::public_servers(config.network)
             .into_iter()
@@ -2251,6 +2257,7 @@ pub(crate) fn servers_for(
                     .clone();
                 let chosen = BackendConfig::Public {
                     server: Some(server.id),
+                    tor: false,
                 };
                 let endpoint = chain::endpoints(&chosen, config.network, &config.electrum_certs)
                     .ok()?
@@ -2269,6 +2276,21 @@ pub(crate) fn servers_for(
             .into_iter()
             .filter(|(operator, _)| Some(operator) == first.as_ref())
             .map(|(_, endpoint)| endpoint);
+        endpoints.splice(0..0, pushing);
+    }
+    // Through Tor, the onion Electrum servers of the first operator of
+    // the onion rotation, told by the catalogue: an onion host names no
+    // operator.
+    if matches!(
+        config.backend,
+        BackendConfig::Public {
+            server: None,
+            tor: true
+        }
+    ) {
+        let pushing = chain::public::onion_pushing(config.network)
+            .into_iter()
+            .map(|url| Endpoint::Electrum(chain::electrum::Target::new(url, None)));
         endpoints.splice(0..0, pushing);
     }
     Ok(endpoints)

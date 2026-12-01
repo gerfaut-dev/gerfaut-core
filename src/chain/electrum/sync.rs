@@ -39,7 +39,7 @@ use crate::chain::proof::{
 };
 use crate::chain::{
     ANOTHER_NETWORK, FAR_BEHIND, Fault, Held, IMPOSSIBLE_TIP, Plan, Scan, Synced, TIP_LAG_MAX,
-    follows_far_below, has_proof_of_work, height_limit,
+    UNWORKED_BLOCK, follows_far_below, has_proof_of_work, height_limit,
 };
 use crate::network::Network;
 
@@ -302,7 +302,9 @@ impl Chain {
     ///
     /// A block of the wallet that holds a confirmation, in `confirmed`,
     /// and that the server replaces below its latest blocks, is replaced
-    /// on proof alone ([`prove_below_the_latest`]).
+    /// on proof alone ([`prove_below_the_latest`]); any other the server
+    /// replaces there, with a header that carries the work of its height
+    /// ([`worked_in_place`]).
     fn read(
         client: &impl ElectrumApi,
         local: &CheckPoint,
@@ -361,6 +363,7 @@ impl Chain {
                     });
                 }
                 same_network(client, &local, &mut network_checked)?;
+                worked_in_place(network, at, &header)?;
             }
             return Err(Error::Message(
                 "the server's chain never meets the wallet's".to_owned(),
@@ -384,14 +387,16 @@ impl Chain {
         let mut agreement = None;
         for checkpoint in local.iter() {
             let at = checkpoint.height();
-            let hash = match hashes.get(&at) {
-                Some(hash) => *hash,
+            // A header read here, below the latest blocks, which were
+            // checked already.
+            let (hash, read) = match hashes.get(&at) {
+                Some(hash) => (*hash, None),
                 None => {
                     let header = client.block_header(at as usize)?;
                     let hash = header.block_hash();
                     hashes.insert(at, hash);
                     headers.insert(at, header);
-                    hash
+                    (hash, Some(header))
                 }
             };
             if hash == checkpoint.hash() {
@@ -399,6 +404,9 @@ impl Chain {
                 break;
             }
             same_network(client, &local, &mut network_checked)?;
+            if let Some(header) = read {
+                worked_in_place(network, at, &header)?;
+            }
         }
         let agreement = agreement.ok_or_else(|| {
             Error::Message("the server's chain never meets the wallet's".to_owned())
@@ -528,6 +536,18 @@ fn prove_below_the_latest(
         return Err(unproven());
     }
     Ok(())
+}
+
+/// Refuses a header the server puts at `at` in place of the wallet's
+/// block without the work `network` asks for there
+/// ([`has_proof_of_work`]): it goes into the wallet's chain as the block
+/// of that height, a confirmation there or not.
+fn worked_in_place(network: Network, at: u32, header: &Header) -> Result<(), Error> {
+    if has_proof_of_work(network, at, header) {
+        Ok(())
+    } else {
+        Err(Error::Message(UNWORKED_BLOCK.to_owned()))
+    }
 }
 
 /// Refuses a server of another network, once its chain and the

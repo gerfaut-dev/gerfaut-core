@@ -62,7 +62,7 @@ impl WalletManager {
     /// accepted for it stays keyed to it.
     pub async fn set_backend(&self, network: Network, config: BackendConfig) -> CoreResult<()> {
         let result: CoreResult<()> = async {
-            let config = config.canonical()?;
+            let config = config.canonical_on(network)?;
             self.state.lock().await.commit(|payload| {
                 payload.settings.backends.insert(network, config);
                 Ok(())
@@ -246,7 +246,9 @@ impl WalletManager {
             let config = config.canonical()?;
             let server = match &config {
                 BackendConfig::CustomElectrum { url: server, .. } => Some(server.as_str()),
-                BackendConfig::Public { server: Some(id) } => chain::public::find(network, id)
+                BackendConfig::Public {
+                    server: Some(id), ..
+                } => chain::public::find(network, id)
                     .filter(|entry| entry.protocol() == chain::public::ServerProtocol::Electrum)
                     .map(|entry| entry.url()),
                 _ => None,
@@ -455,7 +457,7 @@ impl WalletManager {
                     | BackendConfig::CustomElectrum { url, .. } => {
                         url.to_ascii_lowercase().contains(".onion")
                     }
-                    BackendConfig::Public { .. } => false,
+                    BackendConfig::Public { tor, .. } => *tor,
                 },
             }
         })

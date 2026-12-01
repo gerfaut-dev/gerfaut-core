@@ -191,6 +191,7 @@ fn v0_1_0_backends() -> BTreeMap<Network, BackendConfig> {
             Network::Testnet4,
             BackendConfig::Public {
                 server: Some("electrum:blackie.c3-soft.com".to_owned()),
+                tor: false,
             },
         ),
     ])

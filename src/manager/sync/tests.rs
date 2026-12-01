@@ -247,6 +247,7 @@ fn the_server_that_answered_is_told_by_protocol_and_port() {
     let electrum = chain::endpoints(
         &chain::BackendConfig::Public {
             server: Some("electrum:blockstream.info".to_owned()),
+            tor: false,
         },
         Network::Mainnet,
         &none,
@@ -285,6 +286,7 @@ fn mainnet() -> (Vec<Endpoint>, Endpoint) {
     let electrum = chain::endpoints(
         &chain::BackendConfig::Public {
             server: Some("electrum:blockstream.info".to_owned()),
+            tor: false,
         },
         Network::Mainnet,
         &none,

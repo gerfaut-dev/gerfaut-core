@@ -51,11 +51,11 @@ use super::page::PageTx;
 use super::{Client, Counts, PAGE, PARALLEL_REQUESTS};
 use crate::chain::proof::{
     Proof, above_the_tip, chain_to_checkpoint, chained, chains_to_read, chains_up_to,
-    check_confirmation, esplora_chains, height, recheck,
+    check_confirmation, esplora_chains, height, recheck, work_proves,
 };
 use crate::chain::{
-    BEHIND, FAR_BEHIND, Fault, Held, IMPOSSIBLE_TIP, Plan, Reading, Scan, ScriptFacts, Synced,
-    TIP_LAG_MAX, follows_far_below, has_proof_of_work, height_limit,
+    BEHIND, CHAIN_MOVED, FAR_BEHIND, Fault, Held, IMPOSSIBLE_TIP, Plan, Reading, Scan, ScriptFacts,
+    Synced, TIP_LAG_MAX, UNWORKED_BLOCK, follows_far_below, has_proof_of_work, height_limit,
 };
 use crate::network::Network;
 /// Pages read of one script at most: 10,000 confirmed transactions. A
@@ -1186,7 +1186,10 @@ impl Meeting {
     /// Walks the wallet's chain down from its tip to a block the server
     /// has too. The first block they disagree on has the server's
     /// genesis block checked: one of another network would otherwise
-    /// cost a request for every block the wallet holds.
+    /// cost a request for every block the wallet holds. A block the
+    /// server puts in place of the wallet's below its latest blocks
+    /// carries the work of its height, its header read for it, or the
+    /// server is refused.
     async fn find(
         client: &Client,
         network: Network,
@@ -1212,6 +1215,21 @@ impl Meeting {
             }
             if conflicts.is_empty() {
                 super::check_network(client, network).await?;
+            }
+            // Below the latest blocks, checked already, the block the
+            // server names goes into the wallet's chain as it is: its
+            // header must carry the work of its height. A header the
+            // server no longer has is a block a reorganisation took off
+            // its chain between the two requests: this attempt fails
+            // as any other, and the next sync reads the chain again.
+            // Where work proves nothing, the header is not read at all.
+            if !latest.contains_key(&local.height()) && work_proves(network, local.height()) {
+                let Some(header) = block_header(client, remote).await? else {
+                    return Err(Fault::other(CHAIN_MOVED));
+                };
+                if !has_proof_of_work(network, local.height(), &header) {
+                    return Err(Fault::other(UNWORKED_BLOCK));
+                }
             }
             conflicts.push(BlockId {
                 height: local.height(),

@@ -1630,6 +1630,133 @@ mod servers {
         }
     }
 
+    /// The real block 1 of mainnet, mined.
+    const BLOCK_1: &str = "010000006fe28c0ab6f1b372c1a6a246ae63f74f931e8365e15a089c68d6190000000000982051fd1e4ba744bbbe680e1fee14677ba1a3c3540bf7b1cdb606e857233e0e61bc6649ffff001d01e36299";
+
+    /// A mainnet wallet whose block 1, which holds no confirmation, is
+    /// none of the chain's, and whose tip is `top` when there is one.
+    fn with_a_block_1_of_its_own(top: Option<u32>) -> Plan {
+        let genesis = bdk_wallet::bitcoin::constants::genesis_block(Network::Mainnet.to_bitcoin());
+        let ours = |height, byte| BlockId {
+            height,
+            hash: BlockHash::from_byte_array([byte; 32]),
+        };
+        let tip = CheckPoint::new(BlockId {
+            height: 0,
+            hash: genesis.block_hash(),
+        })
+        .extend(std::iter::once(ours(1, 0x11)).chain(top.map(|top| ours(top, 0x22))))
+        .unwrap();
+        Plan {
+            tip,
+            ..plan(Network::Mainnet)
+        }
+    }
+
+    /// An Electrum server that replaces a block of the wallet below its
+    /// latest blocks, one that holds no confirmation, is refused when its
+    /// header there carries no work, the server at the wallet's tip or a
+    /// few blocks behind it; with the real block, mined, the wallet takes
+    /// it, as in any reorganisation.
+    #[tokio::test]
+    async fn an_electrum_block_replaced_below_the_latest_carries_its_work() {
+        let real = header(BLOCK_1);
+        for top in [None, Some(963_650)] {
+            for mined in [false, true] {
+                let server = mainnet().await;
+                if mined {
+                    server.state.lock().unwrap().served.insert(1, real);
+                }
+                let target = Target::new(format!("tcp://{}", server.address), None);
+                let plan = with_a_block_1_of_its_own(top);
+                let synced =
+                    crate::chain::electrum::sync(&target, plan, None, Duration::from_secs(30))
+                        .await;
+                if mined {
+                    let synced = synced.unwrap();
+                    if top.is_none() {
+                        let chain = synced.update.chain.unwrap();
+                        assert_eq!(chain.get(1).unwrap().hash(), real.block_hash());
+                    }
+                } else {
+                    let refused = refusal(synced);
+                    assert!(
+                        refused.contains(crate::chain::UNWORKED_BLOCK),
+                        "{top:?}: {refused}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// An Esplora server that replaces a block of the wallet below its
+    /// latest blocks, one that holds no confirmation, is refused when the
+    /// header of the block it names there carries no work; with the real
+    /// block, mined, the wallet takes it, as in any reorganisation.
+    #[tokio::test]
+    async fn an_esplora_block_replaced_below_the_latest_carries_its_work() {
+        let real = header(BLOCK_1);
+        for mined in [false, true] {
+            let server = mainnet_mempool(10).await;
+            if mined {
+                server.state.lock().unwrap().served.insert(1, real);
+            }
+            let synced = esplora_sync(&server, with_a_block_1_of_its_own(None)).await;
+            if mined {
+                let chain = synced.unwrap().update.chain.unwrap();
+                assert_eq!(chain.get(1).unwrap().hash(), real.block_hash());
+            } else {
+                let refused = refusal(synced);
+                assert!(refused.contains(crate::chain::UNWORKED_BLOCK), "{refused}");
+            }
+        }
+    }
+
+    /// A block an Esplora server named a request before and no longer
+    /// has, its header gone with a reorganisation between the two, fails
+    /// the attempt as a chain that moved: an honest server is not taken
+    /// for one that forges blocks.
+    #[tokio::test]
+    async fn an_esplora_block_gone_before_its_header_is_read_is_no_forgery() {
+        let server = mainnet_mempool(10).await;
+        server
+            .state
+            .lock()
+            .unwrap()
+            .height_hashes
+            .insert(1, "33".repeat(32));
+        let refused = refusal(esplora_sync(&server, with_a_block_1_of_its_own(None)).await);
+        assert!(refused.contains(crate::chain::CHAIN_MOVED), "{refused}");
+        assert!(!refused.contains(crate::chain::UNWORKED_BLOCK), "{refused}");
+    }
+
+    /// On signet, whose blocks prove no work, the block an Esplora server
+    /// names below its latest blocks is taken without reading its header:
+    /// that request would prove nothing.
+    #[tokio::test]
+    async fn an_esplora_block_replaced_where_work_proves_nothing_reads_no_header() {
+        let server = mempool(Network::Signet).await;
+        list(&server, Vec::new());
+        let theirs = FakeMempool::header_at_height(&server.state.lock().unwrap(), 1).block_hash();
+        let genesis = bdk_wallet::bitcoin::constants::genesis_block(Network::Signet.to_bitcoin());
+        let tip = CheckPoint::new(BlockId {
+            height: 0,
+            hash: genesis.block_hash(),
+        })
+        .extend([BlockId {
+            height: 1,
+            hash: BlockHash::from_byte_array([0x11; 32]),
+        }])
+        .unwrap();
+        let plan = Plan {
+            tip,
+            ..address_plan(Network::Signet, Held::default())
+        };
+        let synced = esplora_sync(&server, plan).await.unwrap();
+        assert_eq!(synced.update.chain.unwrap().get(1).unwrap().hash(), theirs);
+        assert_eq!(asked(&server, &format!("/block/{theirs}/header")), 0);
+    }
+
     /// The tests that count what proving block 702,861 costs, one at a
     /// time: what one proves, the session keeps for the others.
     static COINBASE_BLOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

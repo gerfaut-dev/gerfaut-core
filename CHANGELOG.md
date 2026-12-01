@@ -27,6 +27,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `diagnostic::note` keeps the code of a failure for the diagnostics, in memory only: the last eight, newest first, gone with the process. Every failed sync is noted by the core itself; an app notes the failures it receives.
 - A backup carries, for each descriptor wallet, the index of the last receive address handed out (`last_receive_index`), and a restore reveals the wallet up to it, at most 10,000: "New address" on the restoring device never offers an address the other one already gave. A wallet the restoring device already watches is still skipped, but moves up to that index too, never back, whichever wallets the restore was asked for. The field is optional: earlier builds ignore it and restore from the first address, as a backup without it still does.
 - `BackupPreview.gap_limit` is the gap limit applying the backup's settings would put in place, bounded as the restore bounds it, and each `BackupBackendPreview` says with `cleartext` whether that server would be read without encryption (Electrum over `tcp://`, Esplora over `http://`, outside a `.onion`). `BackendConfig::is_cleartext` answers the same for any backend.
+- The automatic public backend can go through Tor: `{"type":"public_esplora","tor":true}`. Syncs, broadcasts, previews and the live watch then reach the same operators at the onion addresses they publish, and never fall back to the clear when Tor is down. Off, it is stored as before. Tor with a chosen server is refused, and so is Tor on a network without a public onion (`invalid backend: no public server over Tor on regtest`). Its `label` is the onion host first tried.
 
 ### Changed
 
@@ -65,6 +66,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A first sync and a rescan now walk each keychain up to the last address the wallet revealed, then a gap limit further, or a gap limit past the last address paid if that is further. Later syncs already read every address the wallet revealed. Before, they stopped a gap limit past the last address paid. After a restore that reveals the addresses handed out on the other device, a payment to one of them, or just past them, only showed up at the next sync.
 - Over Electrum, syncing a watched address now fails when the server lists the transaction that paid a coin you spent, then refuses to give it. Before, the spend was read as a payment received for its change. If the transaction is not in the listed history and the server does not have it, only the fee stays unknown.
 - Over Electrum, a refusal in a batch of headers, merkle branches, coinbases or header chains is now recognized even when the server answers out of order. Each request is asked again on its own, and a confirmation the server will not prove stays unconfirmed. Before, the sync failed with "unexpected response".
+- A restore tells wallets apart by their material, however its text is written. A descriptor with `h` in place of `'`, or without its checksum, and an address in capitals, are the wallet the device already watches, or another copy in the same backup, and are skipped. Before, each came back as a second wallet. Adding a wallet that a restore brought back in another spelling is refused as a duplicate too.
 
 ### Security
 
@@ -86,6 +88,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A backup sealed at envelope version 1 is refused as unreadable: every backup Gerfaut ever wrote is at version 2 or later. A vault at version 1 still opens.
 - The record of failed unlock attempts is replaced with a retry on Windows, as the vault is. When a success cannot remove it, it is emptied instead.
 - The built-in Tor client is arti 2.8.0, with its security fixes. arti now carries the fix for the clock limit search that never ended on Windows, so the core stops replacing `saturating-time` with a patched copy.
+- A block that a server puts in place of one of the wallet's, below its latest blocks, must carry the work of its height, over Electrum and Esplora alike, even where no confirmation of the wallet sits. Over Esplora, this costs one more request per block replaced there.
 
 ## [0.1.0] - 2026-10-21
 
