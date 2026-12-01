@@ -876,7 +876,16 @@ fn check_pair(
     external: &Descriptor<DescriptorPublicKey>,
     internal: &Descriptor<DescriptorPublicKey>,
 ) -> CoreResult<()> {
-    pair_holds(external, internal, true)
+    pair_holds(external, internal, true)?;
+    if external.has_wildcard() && !internal.has_wildcard() {
+        return Err(CoreError::InvalidInput {
+            kind: "descriptor",
+            detail: "the change descriptor has no wildcard (`/*`): every payment's change \
+                     would go to one address"
+                .to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// [`check_pair`] for a pair that reaches the engine without the
@@ -2172,8 +2181,7 @@ mod tests {
 
     /// A change descriptor that is one receive address, named by the
     /// last step of its key's path or of its origin, is refused: every
-    /// change would land there. A fixed change address that is no
-    /// receive address is left alone, as is a pair of ranged branches.
+    /// change would land there. A pair of ranged branches is left alone.
     #[test]
     fn a_change_that_is_a_receive_address_is_refused() {
         let receive = format!("wpkh({TPUB}/0/*)");
@@ -2188,12 +2196,11 @@ mod tests {
              change needs a path of its own"
         );
         assert!(refused(&format!("wpkh({TPUB}/0/0)")).contains("at index 0"));
-        // A fixed change address of the same key elsewhere: no proof.
+        // A fixed change address of the same key elsewhere is no receive
+        // address, and is refused at adding for having no wildcard.
         let other = format!("{receive}\nwpkh({TPUB}/1/0)");
-        assert_eq!(
-            parse_input(&other).unwrap().kind,
-            RecognizedKind::DescriptorPair
-        );
+        let error = parse_input(&other).unwrap_err().to_string();
+        assert!(error.contains("no wildcard"), "{error}");
         // And a backup holding such a pair is refused alike.
         let stored = |internal: &str| {
             check_stored_pair(&receive.parse().unwrap(), &internal.parse().unwrap())
@@ -3037,6 +3044,24 @@ mod tests {
         check_stored_pair(&raw(XPUB, 0), &raw(XPUB, 1)).unwrap();
         assert!(check_stored_pair(&raw(XPUB, 0), &raw(XPUB_C, 1)).is_err());
         assert!(check_pair(&raw(XPUB, 0), &raw(XPUB, 1)).is_err());
+    }
+
+    /// A pair whose receive descriptor ranges over addresses takes a
+    /// change descriptor that does too; read back from a vault or a
+    /// backup, such a pair still loads.
+    #[test]
+    fn a_change_descriptor_without_a_wildcard_is_refused() {
+        let error = parse_input(&format!("wpkh({XPUB}/0/*)\nwpkh({XPUB}/1/0)"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no wildcard"), "{error}");
+
+        let parsed = parse_input(&format!("wpkh({XPUB}/0/*)\nwpkh({XPUB}/1/*)")).unwrap();
+        assert_eq!(parsed.kind, RecognizedKind::DescriptorPair);
+
+        let receive = read_descriptor(&format!("wpkh({XPUB}/0/*)")).unwrap();
+        let change = read_descriptor(&format!("wpkh({XPUB}/1/0)")).unwrap();
+        check_stored_pair(&receive, &change).unwrap();
     }
 
     #[test]
