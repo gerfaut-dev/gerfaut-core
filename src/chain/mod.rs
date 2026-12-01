@@ -294,19 +294,63 @@ pub(crate) const SERVER_WORDS_MAX: usize = 200;
 
 /// What a server wrote, a refusal or an error, kept to what a screen may
 /// show it as: one line of 200 characters at most, an ellipsis past them,
-/// without the control characters that break a line or the marks that
+/// without the control characters that break a line, the marks that
 /// turn the text around them
-/// ([`crate::wallet::tx_extras::is_bidi_control`]). Anyone who runs a
-/// server writes them, and they end up on a screen beside amounts.
+/// ([`crate::wallet::tx_extras::is_bidi_control`]), or the characters
+/// that show nothing or stack on the one before them
+/// ([`is_unseen_or_stacked`]). Anyone who runs a server writes them, and
+/// they end up on a screen beside amounts.
 pub(crate) fn server_words(text: &str) -> String {
-    let mut kept = text
-        .chars()
-        .filter(|c| !c.is_control() && !crate::wallet::tx_extras::is_bidi_control(*c));
+    let mut kept = text.chars().filter(|c| {
+        !c.is_control()
+            && !crate::wallet::tx_extras::is_bidi_control(*c)
+            && !is_unseen_or_stacked(*c)
+    });
     let mut short: String = kept.by_ref().take(SERVER_WORDS_MAX).collect();
     if kept.next().is_some() {
         short.push('\u{2026}');
     }
     short
+}
+
+/// The characters that format text without showing (soft hyphen,
+/// zero-width spaces and joiners, invisible operators, byte-order mark,
+/// tags), and the marks that combine with the character before them,
+/// which a server can pile up past the line it is shown on.
+const UNSEEN_OR_STACKED: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'),
+    ('\u{0300}', '\u{036F}'),
+    ('\u{0483}', '\u{0489}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{06DD}', '\u{06DD}'),
+    ('\u{070F}', '\u{070F}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08E2}', '\u{08E2}'),
+    ('\u{180B}', '\u{180F}'),
+    ('\u{1AB0}', '\u{1AFF}'),
+    ('\u{1DC0}', '\u{1DFF}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{2060}', '\u{2064}'),
+    ('\u{206A}', '\u{206F}'),
+    ('\u{20D0}', '\u{20FF}'),
+    ('\u{FE00}', '\u{FE0F}'),
+    ('\u{FE20}', '\u{FE2F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{13430}', '\u{1343F}'),
+    ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0000}', '\u{E007F}'),
+    ('\u{E0100}', '\u{E01EF}'),
+];
+
+/// Whether a character is one of [`UNSEEN_OR_STACKED`].
+fn is_unseen_or_stacked(c: char) -> bool {
+    UNSEEN_OR_STACKED
+        .iter()
+        .any(|(first, last)| (*first..=*last).contains(&c))
 }
 
 /// What every HTTP client of the core is built from: one that takes no
@@ -1459,6 +1503,36 @@ pub(crate) async fn fetch_address_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server's words lose what shows nothing and what stacks on the
+    /// character before it, and keep the letters around them, accented
+    /// ones written as one character included.
+    #[test]
+    fn a_servers_words_keep_only_what_shows_on_its_line() {
+        let unseen = [
+            '\u{00AD}',
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{FEFF}',
+            '\u{E0001}',
+            '\u{E0041}',
+            '\u{E007F}',
+        ];
+        for c in unseen {
+            assert_eq!(server_words(&format!("a{c}b")), "ab", "{:X}", c as u32);
+        }
+        let stacked = [
+            '\u{0300}', '\u{036F}', '\u{1AB0}', '\u{1DC0}', '\u{20D0}', '\u{FE20}', '\u{FE0F}',
+        ];
+        for c in stacked {
+            let piled: String = std::iter::repeat_n(c, 50).collect();
+            assert_eq!(server_words(&format!("Z{piled}!")), "Z!", "{:X}", c as u32);
+        }
+        assert_eq!(server_words("café déjà"), "café déjà");
+    }
 
     /// What tells a client that reads the environment's proxy from one
     /// that does not, whatever this machine's environment holds.
