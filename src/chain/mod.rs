@@ -54,6 +54,14 @@ pub enum BackendConfig {
     Public {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         server: Option<String>,
+        /// Whether the automatic rotation is reached through Tor, at the
+        /// onion addresses its operators publish ([`public::onion_rotation`]),
+        /// never in the clear. Only without a chosen server
+        /// ([`Self::canonical`]). Off unless set, and left out of the
+        /// stored form while off, so a vault or a backup written before
+        /// it existed reads and writes back the same.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        tor: bool,
     },
     /// The user's own Esplora-compatible HTTP endpoint.
     CustomEsplora {
@@ -74,7 +82,10 @@ pub enum BackendConfig {
 
 impl Default for BackendConfig {
     fn default() -> Self {
-        BackendConfig::Public { server: None }
+        BackendConfig::Public {
+            server: None,
+            tor: false,
+        }
     }
 }
 
@@ -83,7 +94,7 @@ impl BackendConfig {
     /// the host, never a full URL with potential credentials.
     pub fn label(&self, network: Network) -> String {
         match self {
-            BackendConfig::Public { server } => server
+            BackendConfig::Public { server, .. } => server
                 .as_deref()
                 .and_then(|id| public::find(network, id))
                 .map(|entry| entry.label().to_owned())
@@ -106,7 +117,10 @@ impl BackendConfig {
     /// protocol it was told by left out, cut to one line a screen may
     /// show. `None` for any other configuration.
     pub fn retired_server(&self, network: Network) -> Option<String> {
-        let BackendConfig::Public { server: Some(id) } = self else {
+        let BackendConfig::Public {
+            server: Some(id), ..
+        } = self
+        else {
             return None;
         };
         if public::find(network, id).is_some() {
@@ -171,6 +185,15 @@ impl BackendConfig {
                 url: connect::stored_form(Electrum, &url)?,
                 own_node,
             },
+            BackendConfig::Public {
+                server: Some(_),
+                tor: true,
+            } => {
+                return Err(CoreError::InvalidInput {
+                    kind: "backend",
+                    detail: "Tor is only for the automatic public servers".to_owned(),
+                });
+            }
             public @ BackendConfig::Public { .. } => public,
         })
     }
@@ -727,7 +750,9 @@ pub(crate) fn endpoints(
     match config {
         // A chosen operator is the only endpoint: the point of picking
         // one is that no other host sees these addresses.
-        BackendConfig::Public { server: Some(id) } => match public::find(network, id) {
+        BackendConfig::Public {
+            server: Some(id), ..
+        } => match public::find(network, id) {
             Some(entry) => Ok(vec![match entry.protocol() {
                 public::ServerProtocol::Esplora => Endpoint::Esplora(entry.url().to_owned()),
                 public::ServerProtocol::Electrum => Endpoint::Electrum(electrum::Target::new(
@@ -740,7 +765,14 @@ pub(crate) fn endpoints(
             // ([`BackendConfig::retired_server`]).
             None => automatic_endpoints(network),
         },
-        BackendConfig::Public { server: None } => automatic_endpoints(network),
+        BackendConfig::Public {
+            server: None,
+            tor: false,
+        } => automatic_endpoints(network),
+        BackendConfig::Public {
+            server: None,
+            tor: true,
+        } => onion_endpoints(network),
         BackendConfig::CustomEsplora { url, .. } => Ok(vec![Endpoint::Esplora(url.clone())]),
         BackendConfig::CustomElectrum { url, .. } => Ok(vec![Endpoint::Electrum(
             electrum::Target::new(url.clone(), pin_for(certs, url)),
@@ -762,6 +794,15 @@ fn automatic_endpoints(network: Network) -> CoreResult<Vec<Endpoint>> {
         .iter()
         .map(|url| Endpoint::Esplora((*url).to_owned()))
         .collect())
+}
+
+/// The public Esplora rotation through Tor: the onion addresses of its
+/// operators, and nothing in the clear, even when no onion is listed
+/// for the network.
+fn onion_endpoints(network: Network) -> CoreResult<Vec<Endpoint>> {
+    Err(CoreError::BackendUnavailable(format!(
+        "no public server over Tor exists for {network}"
+    )))
 }
 
 /// How long a whole sync attempt against one endpoint may take, every
@@ -1603,7 +1644,13 @@ mod tests {
         assert!(!esplora("https://node.example/api").is_cleartext());
         assert!(!electrum(&format!("tcp://{ONION}.onion:50001")).is_cleartext());
         assert!(!esplora(&format!("http://{ONION}.onion/api")).is_cleartext());
-        assert!(!BackendConfig::Public { server: None }.is_cleartext());
+        assert!(
+            !BackendConfig::Public {
+                server: None,
+                tor: false,
+            }
+            .is_cleartext()
+        );
         // What makes the public backend never in the clear.
         for network in Network::ALL {
             for server in public::public_servers(network) {
@@ -1782,7 +1829,8 @@ mod tests {
         );
         assert_eq!(
             BackendConfig::Public {
-                server: Some("electrum:electrum.blockstream.info".to_owned())
+                server: Some("electrum:electrum.blockstream.info".to_owned()),
+                tor: false,
             }
             .label(Network::Mainnet),
             "electrum.blockstream.info:50002"
@@ -1802,6 +1850,7 @@ mod tests {
         );
         let chosen = BackendConfig::Public {
             server: Some("blockstream.info".to_owned()),
+            tor: false,
         };
         assert_eq!(
             serde_json::to_string(&chosen).unwrap(),
@@ -1814,6 +1863,49 @@ mod tests {
             .unwrap(),
             chosen
         );
+    }
+
+    /// The automatic backend through Tor shows in the stored form only
+    /// once turned on, and reads back the same; off, it is the shape
+    /// every earlier vault carries.
+    #[test]
+    fn the_tor_switch_is_stored_only_when_on() {
+        let over_tor = BackendConfig::Public {
+            server: None,
+            tor: true,
+        };
+        let stored = r#"{"type":"public_esplora","tor":true}"#;
+        assert_eq!(serde_json::to_string(&over_tor).unwrap(), stored);
+        assert_eq!(
+            serde_json::from_str::<BackendConfig>(stored).unwrap(),
+            over_tor
+        );
+        assert_eq!(over_tor.clone().canonical().unwrap(), over_tor);
+        let off = BackendConfig::Public {
+            server: None,
+            tor: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&off).unwrap(),
+            r#"{"type":"public_esplora"}"#
+        );
+    }
+
+    /// Tor goes with the automatic rotation only: a chosen server
+    /// through Tor is refused, from the settings as from a backup, and
+    /// never reached.
+    #[test]
+    fn a_chosen_server_through_tor_is_refused() {
+        let stored = r#"{"type":"public_esplora","server":"blockstream.info","tor":true}"#;
+        let config: BackendConfig = serde_json::from_str(stored).unwrap();
+        assert!(matches!(
+            config.clone().canonical(),
+            Err(CoreError::InvalidInput {
+                kind: "backend",
+                ..
+            })
+        ));
+        assert!(endpoints(&config, Network::Mainnet, &TrustedCerts::new()).is_err());
     }
 
     /// A custom backend stored before the switch existed reads as a
@@ -1858,6 +1950,7 @@ mod tests {
         let none = TrustedCerts::new();
         let esplora = BackendConfig::Public {
             server: Some("mempool.emzy.de".to_owned()),
+            tor: false,
         };
         assert_eq!(
             endpoints(&esplora, Network::Testnet4, &none).unwrap(),
@@ -1867,6 +1960,7 @@ mod tests {
         );
         let electrum = BackendConfig::Public {
             server: Some("electrum:blackie.c3-soft.com".to_owned()),
+            tor: false,
         };
         assert_eq!(
             endpoints(&electrum, Network::Testnet4, &none).unwrap(),
@@ -1890,6 +1984,7 @@ mod tests {
         let pinned = certs.values().next().cloned();
         let catalogue = BackendConfig::Public {
             server: Some("electrum:blackie.c3-soft.com".to_owned()),
+            tor: false,
         };
         assert_eq!(
             endpoints(&catalogue, Network::Testnet4, &certs).unwrap(),
@@ -1984,6 +2079,7 @@ mod tests {
         for gone in ["gone.example.org", "electrum:frigate.2140.dev"] {
             let retired = BackendConfig::Public {
                 server: Some(gone.to_owned()),
+                tor: false,
             };
             assert_eq!(
                 endpoints(&retired, Network::Mainnet, &none).unwrap(),

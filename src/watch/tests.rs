@@ -2190,6 +2190,7 @@ fn the_automatic_backend_prefers_a_server_that_pushes() {
     // A chosen server is the only one, whatever it speaks.
     let chosen = config(BackendConfig::Public {
         server: Some("blockstream.info".to_owned()),
+        tor: false,
     });
     assert_eq!(
         candidates(&chosen).unwrap(),
@@ -2592,7 +2593,10 @@ fn the_verdict_says_why_scripts_are_left_out_and_the_way_out() {
         WalletCoverage::of("a".to_owned(), 3, 57, 7),
         WalletCoverage::of("b".to_owned(), 2, 0, 0),
     ];
-    let public = BackendConfig::Public { server: None };
+    let public = BackendConfig::Public {
+        server: None,
+        tor: false,
+    };
     let custom = |own_node| BackendConfig::CustomElectrum {
         url: "ssl://node.example.org:50002".to_owned(),
         own_node,
@@ -2697,7 +2701,10 @@ fn the_verdict_reads_as_the_apps_expect() {
 /// cut for cost left is kept for the configuration.
 #[test]
 fn a_learned_limit_runs_out() {
-    let timings = Timings::of(&config(BackendConfig::Public { server: None }));
+    let timings = Timings::of(&config(BackendConfig::Public {
+        server: None,
+        tor: false,
+    }));
     let learned = SystemTime::now();
     let after = |secs: u64| learned + Duration::from_secs(secs);
     let mut refusals = Refusals {
@@ -3548,9 +3555,11 @@ async fn live_the_three_transports_see_signet_move() {
     }
     let websocket = config(BackendConfig::Public {
         server: Some("mempool.emzy.de".to_owned()),
+        tor: false,
     });
     let polling = config(BackendConfig::Public {
         server: Some("blockstream.info".to_owned()),
+        tor: false,
     });
 
     let started = std::time::Instant::now();

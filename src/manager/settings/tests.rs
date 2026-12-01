@@ -247,6 +247,7 @@ async fn a_backend_and_its_certificate_are_stored_together_or_not_at_all() {
         (
             BackendConfig::Public {
                 server: Some("mempool.space".to_owned()),
+                tor: false,
             },
             "ssl://mempool.space:60602",
             fingerprint("BB"),
@@ -257,13 +258,17 @@ async fn a_backend_and_its_certificate_are_stored_together_or_not_at_all() {
         (
             BackendConfig::Public {
                 server: Some("electrum:nowhere".to_owned()),
+                tor: false,
             },
             "ssl://mempool.space:60602",
             fingerprint("BB"),
             "not for the Electrum server of this backend",
         ),
         (
-            BackendConfig::Public { server: None },
+            BackendConfig::Public {
+                server: None,
+                tor: false,
+            },
             "ssl://mempool.space:60602",
             fingerprint("BB"),
             "not for the Electrum server of this backend",
@@ -324,6 +329,7 @@ async fn a_backend_and_its_certificate_are_stored_together_or_not_at_all() {
             Network::Signet,
             BackendConfig::Public {
                 server: Some("electrum:mempool.space".to_owned()),
+                tor: false,
             },
             "ssl://mempool.space:60602",
             &fingerprint("CC"),
@@ -334,7 +340,8 @@ async fn a_backend_and_its_certificate_are_stored_together_or_not_at_all() {
     assert_eq!(
         settings.backend_for(Network::Signet),
         BackendConfig::Public {
-            server: Some("electrum:mempool.space".to_owned())
+            server: Some("electrum:mempool.space".to_owned()),
+            tor: false,
         }
     );
     assert_eq!(
@@ -847,7 +854,10 @@ async fn a_secret_typed_as_a_host_is_refused_by_every_call() {
     let settings = manager.settings().await;
     assert_eq!(
         settings.backend_for(Network::Signet),
-        BackendConfig::Public { server: None }
+        BackendConfig::Public {
+            server: None,
+            tor: false,
+        }
     );
     assert!(settings.electrum_certs.is_empty());
 }
@@ -978,6 +988,7 @@ async fn the_settings_name_a_chosen_server_no_longer_offered() {
     let manager = manager(dir.path()).await;
     let chosen = |id: &str| BackendConfig::Public {
         server: Some(id.to_owned()),
+        tor: false,
     };
     manager
         .set_backend(Network::Mainnet, chosen("electrum:frigate.2140.dev"))

@@ -560,11 +560,18 @@ fn chain() -> Vec<Fixture> {
     }
 
     let backends = vec![
-        ("public_rotation", BackendConfig::Public { server: None }),
+        (
+            "public_rotation",
+            BackendConfig::Public {
+                server: None,
+                tor: false,
+            },
+        ),
         (
             "public_one",
             BackendConfig::Public {
                 server: Some(esplora.id.clone()),
+                tor: false,
             },
         ),
         (
@@ -2466,11 +2473,18 @@ fn settings() -> Vec<Fixture> {
                     own_node: true,
                 },
             ),
-            (Network::Signet, BackendConfig::Public { server: None }),
+            (
+                Network::Signet,
+                BackendConfig::Public {
+                    server: None,
+                    tor: false,
+                },
+            ),
             (
                 Network::Testnet4,
                 BackendConfig::Public {
                     server: Some("electrum:retired.example.org".to_owned()),
+                    tor: false,
                 },
             ),
         ]),

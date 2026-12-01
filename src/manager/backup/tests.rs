@@ -481,6 +481,7 @@ async fn a_restored_backend_is_stored_canonical_or_left_out() {
                     Network::Testnet4,
                     BackendConfig::Public {
                         server: Some("mempool.emzy.de".to_owned()),
+                        tor: false,
                     },
                 ),
             ]
@@ -543,6 +544,7 @@ async fn a_restored_backend_is_stored_canonical_or_left_out() {
         settings.backend_for(Network::Testnet4),
         BackendConfig::Public {
             server: Some("mempool.emzy.de".to_owned()),
+            tor: false,
         }
     );
 }
