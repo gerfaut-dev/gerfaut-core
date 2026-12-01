@@ -216,6 +216,12 @@ impl Chain {
     /// Waits until electrs serves `path` with a success, and returns it.
     async fn served(&self, path: &str) -> String {
         let url = format!("http://{}{path}", self.esplora);
+        // reqwest is built without a crypto provider of its own: the
+        // core installs ring on its first TLS connection, which may not
+        // have come yet.
+        let _ = rustls::crypto::CryptoProvider::install_default(
+            rustls::crypto::ring::default_provider(),
+        );
         let started = std::time::Instant::now();
         loop {
             if let Ok(response) = reqwest::get(&url).await
