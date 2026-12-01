@@ -620,7 +620,10 @@ mod tests {
     /// genesis block and the height of its tip, an Electrum server its
     /// version, genesis block and tip header, each of its own network.
     /// Each gets a second try. Run on a machine before a release, never
-    /// in CI: an onion that stays silent leaves the catalogue.
+    /// in CI: an onion that stays silent leaves the catalogue. One that
+    /// answers HTTP 429 was reached all the same, the address being its
+    /// own proof of who answers: it is listed as busy, which the
+    /// rotation already handles by moving on.
     #[cfg(feature = "embedded-tor")]
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "bootstraps Tor and talks to every onion of the catalogue"]
@@ -636,6 +639,7 @@ mod tests {
             .unwrap()
             .proxy();
         let mut silent = Vec::new();
+        let mut busy = Vec::new();
         for network in Network::ALL {
             for onion in onions(network) {
                 let endpoint = match onion.protocol {
@@ -643,6 +647,7 @@ mod tests {
                     Electrum => Endpoint::Electrum(Target::new(onion.url, None)),
                 };
                 let mut reached = false;
+                let mut limited = false;
                 for attempt in 1..=2 {
                     let checked = crate::chain::check::check(
                         std::slice::from_ref(&endpoint),
@@ -651,16 +656,27 @@ mod tests {
                     )
                     .await;
                     eprintln!("{network} {} (try {attempt}): {checked:?}", onion.url);
-                    if matches!(checked, BackendCheck::Reached { .. }) {
-                        reached = true;
-                        break;
+                    match checked {
+                        BackendCheck::Reached { .. } => {
+                            reached = true;
+                            break;
+                        }
+                        BackendCheck::Failed { ref detail, .. }
+                            if detail.starts_with("HTTP 429") =>
+                        {
+                            limited = true;
+                        }
+                        _ => {}
                     }
                 }
-                if !reached {
+                if !reached && limited {
+                    busy.push(format!("{network} {}", onion.url));
+                } else if !reached {
                     silent.push(format!("{network} {}", onion.url));
                 }
             }
         }
+        eprintln!("busy, reached but rate limited: {busy:?}");
         assert!(silent.is_empty(), "silent: {silent:?}");
     }
 
