@@ -652,7 +652,7 @@ fn fault_of(error: &reqwest::Error) -> Fault {
         // Its words are the ones to keep: which certificate check
         // failed, or what came back in place of a handshake.
         if let Some(cause) = find_cause(error, &mut |cause| cause.is::<rustls::Error>()) {
-            return Fault::outage(format!("TLS handshake failed: {cause}"));
+            return Fault::outage(crate::chain::tls::handshake_words(&cause));
         }
         // The connector names the step that failed; the resolver's own
         // words hang below it and vary by platform.

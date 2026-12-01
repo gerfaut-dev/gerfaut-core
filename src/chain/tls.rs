@@ -446,8 +446,19 @@ pub(crate) fn handshake_failed(error: &std::io::Error) -> String {
          use the server's TLS port, or turn TLS off if it has none"
             .to_owned()
     } else {
-        format!("TLS handshake failed: {error}")
+        handshake_words(error)
     }
+}
+
+/// What the TLS library says of a handshake that failed, after the step
+/// it names. Its words carry what the server presented, the names on a
+/// certificate among them, so they are kept to what a server's words
+/// may show ([`crate::chain::server_words`]).
+pub(crate) fn handshake_words(cause: &dyn std::fmt::Display) -> String {
+    format!(
+        "TLS handshake failed: {}",
+        crate::chain::server_words(&cause.to_string())
+    )
 }
 
 /// What one TLS connection to an Electrum server is opened with: the
@@ -648,6 +659,23 @@ pub(crate) fn tcp_connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a failed handshake reports of the server, the names its
+    /// certificate presents included, stays on one line of a server's
+    /// words.
+    #[test]
+    fn a_failed_handshake_says_the_servers_words_on_one_line() {
+        let names = format!("x\ny\u{200B}z{}", "a.example, ".repeat(1_000));
+        let said = handshake_words(&rustls::Error::General(names));
+        let words = said.strip_prefix("TLS handshake failed: ").unwrap();
+        assert!(words.contains("xyza.example, "), "{words}");
+        assert_eq!(
+            words.chars().count(),
+            crate::chain::SERVER_WORDS_MAX + 1,
+            "{words}"
+        );
+        assert!(words.ends_with('\u{2026}'));
+    }
 
     /// Whatever the verifier refuses, the reason reaches the user as a
     /// sentence, never as a debug dump.
