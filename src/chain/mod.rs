@@ -750,6 +750,14 @@ pub(crate) struct Plan {
 pub(crate) struct Scan {
     pub keychain: KeychainKind,
     pub spks: Box<dyn Iterator<Item = (u32, ScriptBuf)> + Send>,
+    /// The last index of the keychain the wallet revealed, when the walk
+    /// starts at or below it: the gap counts from there at the least. A
+    /// routine sync reads every revealed script and walks on from the
+    /// next one; a walk from the first script, which stops a gap past
+    /// the last one paid, would otherwise leave out an address handed
+    /// out further, by "New address" or on the device a backup came
+    /// from, and what was paid past it.
+    pub revealed: Option<u32>,
 }
 
 /// How much of each script an Esplora server is asked for. Either way

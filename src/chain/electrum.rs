@@ -1191,6 +1191,7 @@ mod tests {
                 scans: vec![crate::chain::Scan {
                     keychain: KeychainKind::External,
                     spks: Box::new(spks),
+                    revealed: None,
                 }],
                 stop_gap,
                 reading: crate::chain::Reading::Complete,
@@ -1261,6 +1262,7 @@ mod tests {
                 scans: vec![crate::chain::Scan {
                     keychain: KeychainKind::External,
                     spks: Box::new(spks),
+                    revealed: None,
                 }],
                 stop_gap,
                 reading: crate::chain::Reading::Complete,
@@ -1298,6 +1300,142 @@ mod tests {
             let last_used = used.last().map_or(0, |last| last + 1);
             assert_eq!(heard - last_used, stop_gap, "{used:?}");
         }
+    }
+
+    /// A walk from the first address of a keychain revealed up to an
+    /// index reads every address up to it, and the gap from there or
+    /// from the last one paid, whichever is further: an address handed
+    /// out past the gap, and what was paid a little further on, are read
+    /// as a routine sync reads them. Only what was paid is active.
+    #[tokio::test]
+    async fn a_walk_goes_a_gap_past_the_last_revealed_address() {
+        use bdk_wallet::KeychainKind;
+        use bdk_wallet::bitcoin::constants::genesis_block;
+        use bdk_wallet::chain::{BlockId, CheckPoint};
+
+        use crate::testkit::{FakeElectrum, nowhere, script, scripthash, transaction};
+        fn walked(i: u32) -> String {
+            format!("0014{i:04x}{}", "cd".repeat(18))
+        }
+        // The addresses used, the last one revealed, and the addresses
+        // the server hears of, with a gap of 20.
+        let cases: [(&[u32], u32, u32); 4] = [
+            (&[], 30, 51),
+            (&[30], 30, 51),
+            (&[45], 30, 66),
+            (&[5], 3, 26),
+        ];
+        for (used, revealed, heard) in cases {
+            let server = FakeElectrum::start().await;
+            for &index in used {
+                let parent = transaction(&[nowhere(1, index)], &[(&script(9), 2_000)]);
+                let payment = transaction(
+                    &[OutPoint::new(parent.compute_txid(), 0)],
+                    &[(&walked(index), 1_000)],
+                );
+                server.add_tx(&parent);
+                server.add_tx(&payment);
+                server.set_history(&walked(index), &[(payment.compute_txid(), 0)]);
+            }
+            let genesis = genesis_block(bdk_wallet::bitcoin::Network::Signet).block_hash();
+            let spks = (0u32..).map(|i| (i, ScriptBuf::from_hex(&walked(i)).unwrap()));
+            let plan = crate::chain::Plan {
+                network: crate::network::Network::Signet,
+                tip: CheckPoint::new(BlockId {
+                    height: 0,
+                    hash: genesis,
+                }),
+                start_time: 0,
+                scripts: Vec::new(),
+                scans: vec![crate::chain::Scan {
+                    keychain: KeychainKind::External,
+                    spks: Box::new(spks),
+                    revealed: Some(revealed),
+                }],
+                stop_gap: 20,
+                reading: crate::chain::Reading::Complete,
+                held: crate::chain::Held::default(),
+                told: None,
+            };
+            let target = Target::new(format!("tcp://{}", server.address), None);
+            let synced = sync(&target, plan, None, Duration::from_secs(60))
+                .await
+                .unwrap();
+            assert_eq!(
+                synced
+                    .update
+                    .last_active_indices
+                    .get(&KeychainKind::External),
+                used.last(),
+                "{used:?}, revealed up to {revealed}"
+            );
+            let index_of: std::collections::HashMap<String, u32> =
+                (0..1000).map(|i| (scripthash(&walked(i)), i)).collect();
+            let asked: Vec<u32> = server
+                .state
+                .lock()
+                .unwrap()
+                .calls
+                .iter()
+                .filter(|(method, _)| method == "blockchain.scripthash.get_history")
+                .map(|(_, hash)| index_of[hash])
+                .collect();
+            assert_eq!(
+                asked,
+                (0..heard).collect::<Vec<_>>(),
+                "{used:?}, revealed up to {revealed}"
+            );
+        }
+    }
+
+    /// The addresses a wallet revealed are walked in batches as long as a
+    /// routine sync's, the gap after them a gap at a time: a restore that
+    /// revealed thousands waits on ElectrumX once every fifty, not every
+    /// twenty.
+    #[tokio::test]
+    async fn a_walk_reads_revealed_addresses_in_long_batches() {
+        use bdk_wallet::KeychainKind;
+        use bdk_wallet::bitcoin::constants::genesis_block;
+        use bdk_wallet::chain::{BlockId, CheckPoint};
+
+        use crate::testkit::FakeElectrum;
+        let server = FakeElectrum::start().await;
+        server.state.lock().unwrap().hold = Some((usize::MAX, Duration::from_millis(20)));
+        let genesis = genesis_block(bdk_wallet::bitcoin::Network::Signet).block_hash();
+        let spks = (0u32..).map(|i| {
+            let script = format!("0014{i:04x}{}", "cd".repeat(18));
+            (i, ScriptBuf::from_hex(&script).unwrap())
+        });
+        let plan = crate::chain::Plan {
+            network: crate::network::Network::Signet,
+            tip: CheckPoint::new(BlockId {
+                height: 0,
+                hash: genesis,
+            }),
+            start_time: 0,
+            scripts: Vec::new(),
+            scans: vec![crate::chain::Scan {
+                keychain: KeychainKind::External,
+                spks: Box::new(spks),
+                revealed: Some(119),
+            }],
+            stop_gap: 20,
+            reading: crate::chain::Reading::Complete,
+            held: crate::chain::Held::default(),
+            told: None,
+        };
+        let target = Target::new(format!("tcp://{}", server.address), None);
+        sync(&target, plan, None, Duration::from_secs(60))
+            .await
+            .unwrap();
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.held_most, 50);
+        let read = state
+            .asked
+            .iter()
+            .filter(|method| *method == "blockchain.scripthash.get_history")
+            .count();
+        assert_eq!(read, 140);
     }
 
     /// A walk counts an address used only once a transaction pays it: a
@@ -1348,6 +1486,7 @@ mod tests {
                 scans: vec![crate::chain::Scan {
                     keychain: KeychainKind::External,
                     spks: Box::new(spks),
+                    revealed: None,
                 }],
                 stop_gap: GAP,
                 reading: crate::chain::Reading::Complete,

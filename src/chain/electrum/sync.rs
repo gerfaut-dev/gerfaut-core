@@ -121,13 +121,25 @@ pub(crate) fn run(client: &impl ElectrumApi, plan: Plan) -> Result<Synced, Error
 
     let mut last_active = BTreeMap::new();
     let gap = (stop_gap as usize).max(1);
-    for Scan { keychain, mut spks } in scans {
+    for Scan {
+        keychain,
+        spks,
+        revealed,
+    } in scans
+    {
+        let mut spks = spks.peekable();
         let mut unused = 0usize;
         'scan: loop {
-            let batch: Vec<(u32, ScriptBuf)> = spks
-                .by_ref()
-                .take(walk_batch(stop_gap, gap - unused))
-                .collect();
+            // Up to the last address revealed, the batches are as long as
+            // a routine sync's: it asks for every one of them already, so
+            // the server learns nothing a short batch would keep from it.
+            let size = match (revealed, spks.peek()) {
+                (Some(last), Some((index, _))) if *index <= last => {
+                    usize::try_from(last - index).map_or(LIST_BATCH, |n| (n + 1).min(LIST_BATCH))
+                }
+                _ => walk_batch(stop_gap, gap - unused),
+            };
+            let batch: Vec<(u32, ScriptBuf)> = spks.by_ref().take(size).collect();
             if batch.is_empty() {
                 break;
             }
@@ -159,6 +171,8 @@ pub(crate) fn run(client: &impl ElectrumApi, plan: Plan) -> Result<Synced, Error
                 if pass.paid(script, &history) {
                     unused = 0;
                     last_active.insert(keychain, *index);
+                } else if revealed.is_some_and(|last| *index <= last) {
+                    unused = 0;
                 } else {
                     unused = unused.saturating_add(1);
                     if unused >= gap {
@@ -678,7 +692,7 @@ impl Pass<'_> {
         missing.sort_unstable();
         missing.dedup();
         for heights in missing.chunks(LIST_BATCH) {
-            match client.batch_block_header(heights.iter().copied()) {
+            match batch_headers(client, heights) {
                 Ok(headers) if headers.len() == heights.len() => {
                     for (height, header) in heights.iter().zip(headers) {
                         chain.headers.insert(*height, header);
@@ -835,8 +849,17 @@ fn branches(
     client: &impl ElectrumApi,
     batch: &[(Txid, u32)],
 ) -> Result<Vec<Option<electrum_client::GetMerkleRes>>, Error> {
-    let asked = batch.iter().map(|(txid, height)| (*txid, *height as usize));
-    match client.batch_transaction_get_merkle(asked) {
+    let mut asked = Batch::default();
+    for (txid, height) in batch {
+        asked.transaction_get_merkle(&(*txid, *height as usize));
+    }
+    let proofs = answers(client, &asked).and_then(|answers| {
+        answers
+            .into_iter()
+            .map(|answer| serde_json::from_value(answer).map_err(Error::JSON))
+            .collect::<Result<Vec<electrum_client::GetMerkleRes>, Error>>()
+    });
+    match proofs {
         Ok(proofs) if proofs.len() == batch.len() => Ok(proofs.into_iter().map(Some).collect()),
         Ok(_) => Err(super::raised(Fault::false_proof())),
         Err(error) if refused(&error) => batch
@@ -954,7 +977,7 @@ pub(crate) fn prove_heights(
             Err(error) => return Err(error),
         };
         let txids: Vec<Txid> = found.iter().map(|found| found.tx_hash).collect();
-        let coinbases = match super::patiently(|| client.batch_transaction_get(txids.iter())) {
+        let coinbases = match super::patiently(|| batch_txs(client, &txids)) {
             Ok(coinbases) => coinbases,
             Err(error) if refused(&error) => {
                 one_by_one(&mut verdicts)?;
@@ -990,8 +1013,7 @@ fn coinbase_positions(
             ],
         );
     }
-    client
-        .batch_call(&batch)?
+    answers(client, &batch)?
         .into_iter()
         .map(|answer| serde_json::from_value(answer).map_err(Error::JSON))
         .collect()
@@ -1021,7 +1043,7 @@ pub(crate) fn chains_from(
                 vec![Param::Usize(*from as usize), Param::Usize(*count as usize)],
             );
         }
-        let answers = match super::patiently(|| client.batch_call(&asked)) {
+        let answers = match super::patiently(|| answers(client, &asked)) {
             Ok(answers) if answers.len() == batch.len() => answers,
             Ok(_) => return Err(Error::Message("unexpected response".to_owned())),
             Err(error) if refused(&error) => {
@@ -1098,6 +1120,61 @@ fn refused(error: &Error) -> bool {
         Error::AllAttemptsErrored(errors) => errors.last().is_some_and(refused),
         _ => false,
     }
+}
+
+/// The answers to `batch`, in its order, for a caller that asks each
+/// request alone when the batch is refused. The client of BDK reads the
+/// error of an answer only when it is the one it waits for: the refusal
+/// of a later request, from a server that answers out of order, reaches
+/// it as a `null` result, which no method asked here answers. A `null`
+/// is taken for the refusal it stands for.
+fn answers(client: &impl ElectrumApi, batch: &Batch) -> Result<Vec<serde_json::Value>, Error> {
+    let answers = client.batch_call(batch)?;
+    if answers.iter().any(serde_json::Value::is_null) {
+        return Err(Error::Protocol(serde_json::Value::String(
+            "a request of the batch was refused".to_owned(),
+        )));
+    }
+    Ok(answers)
+}
+
+/// The headers at `heights`, in one batch: see [`answers`].
+fn batch_headers(client: &impl ElectrumApi, heights: &[u32]) -> Result<Vec<Header>, Error> {
+    let mut batch = Batch::default();
+    for height in heights {
+        batch.block_header(*height);
+    }
+    answers(client, &batch)?
+        .iter()
+        .map(|answer| {
+            let hex = answer
+                .as_str()
+                .ok_or_else(|| Error::InvalidResponse(answer.clone()))?;
+            Ok(bdk_wallet::bitcoin::consensus::deserialize(
+                &Vec::<u8>::from_hex(hex)?,
+            )?)
+        })
+        .collect()
+}
+
+/// The transactions `txids` name, in one batch: see [`answers`]. Each
+/// is taken as sent; the caller checks what it is.
+fn batch_txs(client: &impl ElectrumApi, txids: &[Txid]) -> Result<Vec<Transaction>, Error> {
+    let mut batch = Batch::default();
+    for txid in txids {
+        batch.transaction_get(txid);
+    }
+    answers(client, &batch)?
+        .iter()
+        .map(|answer| {
+            let hex = answer
+                .as_str()
+                .ok_or_else(|| Error::InvalidResponse(answer.clone()))?;
+            Ok(bdk_wallet::bitcoin::consensus::deserialize(
+                &Vec::<u8>::from_hex(hex)?,
+            )?)
+        })
+        .collect()
 }
 
 /// Asks for transactions by txid, a batch at a time, and refuses one
