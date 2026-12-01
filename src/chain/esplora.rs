@@ -1391,17 +1391,20 @@ fn to_address_tx(
         })
         .collect();
     let extras = tx_extras::analyze(whole, |op| prevouts.get(op).cloned());
+    // Confirmed in a block it names, or not confirmed at all: a height
+    // alone names no block to prove it in.
+    let height = tx
+        .status
+        .block_height
+        .filter(|_| tx.status.confirmed && tx.status.block_hash.is_some());
     AddressTx {
         txid: tx.txid.to_string(),
         net_sats: crate::chain::net_sats(received, spent),
         fee_sats: fee,
-        // Confirmed in a block it names, or not confirmed at all: a
-        // height alone names no block to prove it in.
-        height: tx
-            .status
-            .block_height
-            .filter(|_| tx.status.confirmed && tx.status.block_hash.is_some()),
-        timestamp: tx.status.block_time,
+        height,
+        // A block's time belongs to a transaction in a block, and comes
+        // back proven with it; one in no block has none.
+        timestamp: tx.status.block_time.filter(|_| height.is_some()),
         vsize: tx.weight.div_ceil(4),
         inputs,
         outputs,
@@ -2146,6 +2149,28 @@ mod error_tests {
         let read = to_address_tx(page, &whole, &ours, Network::Signet);
         assert_eq!(read.net_sats, i64::MAX);
         assert_eq!(crate::chain::net_sats(0, u64::MAX), -i64::MAX);
+    }
+
+    /// A transaction in no block has no block time, whatever time the
+    /// server puts beside it.
+    #[test]
+    fn an_unconfirmed_transaction_has_no_time() {
+        use crate::testkit::ADDRESS_SCRIPT;
+        let listed = format!(
+            r#"{{"txid": "{txid}", "version": 2, "locktime": 0, "weight": 400, "fee": 0,
+                "vin": [{{"txid": "{txid}", "vout": 0, "is_coinbase": false, "sequence": 0, "scriptsig": "",
+                    "prevout": {{"scriptpubkey": "0014aa", "value": 2}}}}],
+                "vout": [{{"scriptpubkey": "{ours}", "value": 1}}],
+                "status": {{"confirmed": false, "block_height": 7, "block_time": 1700000000}}}}"#,
+            txid = "01".repeat(32),
+            ours = ADDRESS_SCRIPT,
+        );
+        let page: PageTx = serde_json::from_str(&listed).unwrap();
+        let ours = ScriptBuf::from_hex(ADDRESS_SCRIPT).unwrap();
+        let whole = page.to_tx();
+        let read = to_address_tx(page, &whole, &ours, Network::Signet);
+        assert_eq!(read.height, None);
+        assert_eq!(read.timestamp, None);
     }
 
     /// A gzipped answer of a sensible size reads as it always did.
