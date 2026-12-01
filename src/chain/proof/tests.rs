@@ -901,7 +901,13 @@ fn a_coinbase_proves_the_height_of_its_block() {
     let longer = ScriptBuf::from_bytes(vec![0x04, 0x10, 0xcd, 0x0e, 0x00]);
     assert_eq!(alone(&coinbase_with(longer), 970_000), Proof::False);
     let exact = ScriptBuf::from_bytes(vec![0x03, 0x10, 0xcd, 0x0e]);
-    assert_eq!(alone(&coinbase_with(exact), 970_000), Proof::Holds);
+    assert_eq!(alone(&coinbase_with(exact.clone()), 970_000), Proof::Holds);
+    // The same coinbase paying an empty script: 64 bytes, the size of
+    // two hashes, read as a pair of them as much as a transaction.
+    let mut paired = coinbase_with(exact);
+    paired.output[0].script_pubkey = ScriptBuf::new();
+    assert_eq!(paired.base_size(), 64);
+    assert_eq!(alone(&paired, 970_000), Proof::Unsure);
 }
 
 /// A checkpoint's height is known with no request, and so is one this
