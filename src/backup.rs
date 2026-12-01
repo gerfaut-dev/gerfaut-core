@@ -300,6 +300,10 @@ pub fn open(bytes: &[u8], password: &str) -> CoreResult<BackupPayload> {
     let key = password_key(password);
     let compressed =
         cipher::unseal_with(BACKUP_MAGIC, bytes, &key).map_err(|error| match error {
+            // Older than any backup: no Gerfaut wrote it.
+            VaultError::UnsupportedVersion(0..=1) => {
+                unreadable("this is not a backup any Gerfaut writes")
+            }
             VaultError::UnsupportedVersion(version) => {
                 newer_gerfaut(&format!("file version {version}"))
             }
@@ -600,6 +604,21 @@ mod tests {
     /// refused under that name, with a code of its own, and never as
     /// the wrong-password failure the restore screens word as "wrong
     /// password, or the file is damaged".
+    /// A backup whose envelope says version 1, older than any backup, is
+    /// unreadable: neither newer nor a wrong password.
+    #[test]
+    fn a_backup_at_envelope_version_1_is_unreadable() {
+        let mut sealed = seal(&payload(), PASSWORD).unwrap();
+        sealed[8] = 1;
+        let error = open(&sealed, PASSWORD).unwrap_err();
+        assert!(matches!(error, CoreError::UnreadableBackup(_)), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("not a backup any Gerfaut writes")
+        );
+    }
+
     #[test]
     fn a_file_from_a_newer_gerfaut_is_not_blamed_on_the_password() {
         let sealed = seal(&payload(), PASSWORD).unwrap();
