@@ -662,7 +662,7 @@ fn write_then_swap(tmp: &Path, bytes: &[u8], target: &Path) -> std::io::Result<(
 /// virus scanner or an indexer reading the temporary file just written,
 /// a backup tool reading the vault. It is tried again a few times,
 /// 310 ms in all, before giving up.
-fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
     #[cfg(windows)]
     {
         rename_waiting(from, to, std::thread::sleep)
