@@ -1253,7 +1253,9 @@ async fn open(
 /// operator runs, in their order: through Tor when it is, in the clear
 /// when it is not. One runs the other when its host is the other's, or
 /// one under it ([`crate::chain::same_operator`]), as the watch picks the Electrum
-/// servers of an operator of the rotation.
+/// servers of an operator of the rotation; two onions of the catalogue,
+/// whose hosts say nothing of who runs them, when the catalogue gives
+/// them the same operator.
 pub(super) fn siblings(candidates: Vec<Endpoint>, endpoint: &Endpoint) -> Vec<(Endpoint, Target)> {
     let ours = endpoint.label();
     candidates

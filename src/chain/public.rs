@@ -403,7 +403,10 @@ pub(crate) fn onion_pushing(network: Network) -> Vec<&'static str> {
         .iter()
         .filter(|onion| onion.protocol == Electrum && rotating.contains(&onion.operator))
         .collect();
-    let first = pushing.first().map(|onion| onion.operator);
+    let first = rotating
+        .iter()
+        .find(|operator| pushing.iter().any(|onion| onion.operator == **operator))
+        .copied();
     pushing
         .into_iter()
         .filter(|onion| Some(onion.operator) == first)
