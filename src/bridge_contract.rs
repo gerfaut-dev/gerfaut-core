@@ -1991,6 +1991,12 @@ fn files() -> Vec<Fixture> {
     let backend = BackupBackendPreview {
         network: Network::Mainnet,
         backend: "electrum.example.org".to_owned(),
+        cleartext: false,
+    };
+    let cleartext = BackupBackendPreview {
+        network: Network::Signet,
+        backend: "umbrel.local".to_owned(),
+        cleartext: true,
     };
 
     vec![
@@ -2031,7 +2037,13 @@ fn files() -> Vec<Fixture> {
                 ("refused", previews[2].clone()),
             ],
         ),
-        fixture("BackupBackendPreview", vec![("electrum", backend.clone())]),
+        fixture(
+            "BackupBackendPreview",
+            vec![
+                ("electrum", backend.clone()),
+                ("cleartext", cleartext.clone()),
+            ],
+        ),
         fixture(
             "BackupPreview",
             vec![
@@ -2041,8 +2053,9 @@ fn files() -> Vec<Fixture> {
                         created_at: NOW - 86_400,
                         wallets: previews.clone(),
                         has_settings: true,
-                        backends: vec![backend],
+                        backends: vec![backend, cleartext],
                         electrum_hosts: vec!["electrum.example.org:50002".to_owned()],
+                        gap_limit: Some(35),
                     },
                 ),
                 (
@@ -2053,6 +2066,7 @@ fn files() -> Vec<Fixture> {
                         has_settings: false,
                         backends: vec![],
                         electrum_hosts: vec![],
+                        gap_limit: None,
                     },
                 ),
             ],

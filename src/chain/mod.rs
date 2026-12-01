@@ -132,6 +132,20 @@ impl BackendConfig {
         }
     }
 
+    /// Whether what this server is asked, and what it answers, travels
+    /// unencrypted: an Electrum server over `tcp://` or an Esplora over
+    /// `http://`. Not a `.onion`, which Tor carries encrypted whatever
+    /// the scheme, and never a public server, which all speak TLS.
+    pub fn is_cleartext(&self) -> bool {
+        let (url, plain) = match self {
+            BackendConfig::Public { .. } => return false,
+            BackendConfig::CustomEsplora { url, .. } => (url, "http://"),
+            BackendConfig::CustomElectrum { url, .. } => (url, "tcp://"),
+        };
+        let scheme = url.trim_start().get(..plain.len());
+        scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case(plain)) && !is_onion(url)
+    }
+
     /// The configuration with a custom address in the form the settings
     /// store it in ([`connect::stored_form`]), or the reason the address
     /// cannot be read. Everything that takes a configuration from
@@ -1442,6 +1456,40 @@ mod tests {
             "reqwest's default does"
         );
         assert!(!takes_a_proxy(&http_client().build().unwrap()));
+    }
+
+    /// Plain TCP to an Electrum server and plain HTTP to an Esplora are
+    /// in the clear; TLS, a hidden service and every public server of
+    /// the catalogue are not.
+    #[test]
+    fn a_server_is_in_the_clear_without_tls_outside_tor() {
+        const ONION: &str = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwxyz234567";
+        let electrum = |url: &str| BackendConfig::CustomElectrum {
+            url: url.to_owned(),
+            own_node: false,
+        };
+        let esplora = |url: &str| BackendConfig::CustomEsplora {
+            url: url.to_owned(),
+            own_node: false,
+        };
+        assert!(electrum("tcp://node.example:50001").is_cleartext());
+        assert!(electrum("TCP://192.168.1.10:50001").is_cleartext());
+        assert!(esplora("http://node.example/api").is_cleartext());
+        assert!(!electrum("ssl://node.example:50002").is_cleartext());
+        assert!(!esplora("https://node.example/api").is_cleartext());
+        assert!(!electrum(&format!("tcp://{ONION}.onion:50001")).is_cleartext());
+        assert!(!esplora(&format!("http://{ONION}.onion/api")).is_cleartext());
+        assert!(!BackendConfig::Public { server: None }.is_cleartext());
+        // What makes the public backend never in the clear.
+        for network in Network::ALL {
+            for server in public::public_servers(network) {
+                assert!(
+                    server.url.starts_with("https://") || server.url.starts_with("ssl://"),
+                    "{} is a public server without TLS",
+                    server.url
+                );
+            }
+        }
     }
 
     /// A hidden service is one whatever case its name was read in: a QR

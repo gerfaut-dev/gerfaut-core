@@ -85,6 +85,15 @@ pub struct BackupWallet {
     /// name, restores the generic wallet.
     #[serde(default, skip_serializing_if = "WalletIcon::is_generic")]
     pub icon: WalletIcon,
+    /// The index of the last receive address the writing device had
+    /// revealed: shown on its receive page, or found by a sync. A
+    /// restore reveals the wallet up to it, so "New address" never
+    /// offers what that device already handed out. Left out for a
+    /// single address and for a wallet that revealed none; a build that
+    /// does not know the field restores the wallet from its first
+    /// address, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_receive_index: Option<u32>,
 }
 
 /// Everything a backup decrypts to. The settings fields are present
@@ -151,6 +160,11 @@ pub struct BackupPreview {
     /// settings.
     #[serde(default)]
     pub electrum_hosts: Vec<String>,
+    /// The gap limit the settings would put in place, bounded the way
+    /// the restore bounds it, not the raw value of the file. `None`
+    /// when the backup carries no settings, or none for the gap limit.
+    #[serde(default)]
+    pub gap_limit: Option<u32>,
 }
 
 /// One backend a backup would put in place.
@@ -160,6 +174,10 @@ pub struct BackupBackendPreview {
     /// The host, as [`BackendConfig::label`] names it: never a full
     /// URL, which may carry credentials.
     pub backend: String,
+    /// Whether this server would be read in the clear: see
+    /// [`BackendConfig::is_cleartext`]. The host alone does not say it.
+    #[serde(default)]
+    pub cleartext: bool,
 }
 
 /// One wallet of a backup, as the restore screen lists it.
@@ -410,6 +428,7 @@ mod tests {
                     created_at: 1_754_000_000,
                     live_pinned: true,
                     icon: WalletIcon::default(),
+                    last_receive_index: None,
                 },
                 BackupWallet {
                     name: "Watched".to_owned(),
@@ -422,6 +441,7 @@ mod tests {
                     created_at: 1_754_000_001,
                     live_pinned: false,
                     icon: WalletIcon::default(),
+                    last_receive_index: None,
                 },
             ],
             backends: Some(BTreeMap::from([(

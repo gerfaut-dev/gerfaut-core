@@ -356,6 +356,11 @@ async fn assert_full_backup_restores(source: &str) {
             .all(|w| w.refused.is_none() && !w.already_watched)
     );
     assert_eq!(preview.electrum_hosts, [ELECTRUM_HOST]);
+    // What the preview adds since 0.1.0 is read off what 0.1.0 wrote:
+    // the gap limit it carries, and servers that all speak TLS.
+    assert_eq!(preview.gap_limit, Some(35));
+    assert_eq!(preview.backends.len(), 3);
+    assert!(preview.backends.iter().all(|backend| !backend.cleartext));
 
     let report = manager
         .import_backup(
@@ -383,6 +388,12 @@ async fn assert_full_backup_restores(source: &str) {
     assert_eq!(settings.backends, v0_1_0_backends());
     assert_eq!(settings.gap_limit, 35);
     assert_eq!(settings.electrum_certs, v0_1_0_certs());
+
+    // A 0.1.0 backup says nothing of the addresses handed out: a restored
+    // wallet starts from its first address, which nobody was given here.
+    let savings = listed.iter().find(|w| w.name == "Savings").unwrap();
+    let first = manager.receive_addresses(&savings.id, 0).await.unwrap();
+    assert_eq!((first[0].index, first[0].revealed), (0, false));
 }
 
 #[tokio::test]
