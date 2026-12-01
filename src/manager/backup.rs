@@ -209,27 +209,16 @@ impl WalletManager {
             // the restore as it is.
             let asked_by_index = choices.indexes.is_some();
             let mut refused = Vec::new();
-            // Wallets of the vault the backup says went further: skipped,
-            // but brought up to the addresses handed out on the other side.
-            let mut caught_up: Vec<(String, u32)> = Vec::new();
             for (index, fate) in plan.wallets {
                 let wallet = &payload.wallets[index];
                 let name = wallet.name.trim();
-                let handed_out = furthest_handed_out(&payload, &chosen, wallet);
                 match fate {
-                    Fate::Watched => {
-                        skipped += 1;
-                        if let (Some(last), Some(record)) = (
-                            handed_out,
-                            find_watched(&state.payload, wallet.network, &wallet.kind),
-                        ) && matches!(record.meta.kind, WalletKind::Descriptors { .. })
-                            && !caught_up.iter().any(|(id, _)| *id == record.meta.id)
-                        {
-                            caught_up.push((record.meta.id.clone(), last));
-                        }
-                    }
+                    Fate::Watched => skipped += 1,
                     Fate::Restored(mut engine) => {
-                        if let (Some(engine), Some(last)) = (engine.as_deref_mut(), handed_out) {
+                        if let (Some(engine), Some(last)) = (
+                            engine.as_deref_mut(),
+                            furthest_handed_out(&payload, wallet),
+                        ) {
                             reveal_handed_out(engine, last);
                         }
                         let mut meta = fresh_meta(
@@ -254,9 +243,13 @@ impl WalletManager {
                 }
             }
 
-            // What revealing staged on the engines of the vault's wallets,
-            // stored with the rest below. Revealing only ever moves forward:
-            // a wallet that went further here keeps its own addresses.
+            // Wallets of the vault the backup says went further are brought
+            // up to the addresses handed out on the other side, whichever
+            // wallets were chosen: the apps never offer one already
+            // watched. What revealing staged on their engines is stored
+            // with the rest below. Revealing only ever moves forward: a
+            // wallet that went further here keeps its own addresses.
+            let caught_up = watched_handed_out(&state.payload, &payload);
             let mut caught_up_sets = Vec::with_capacity(caught_up.len());
             for (id, last) in caught_up {
                 match ensure_engine(&mut state, &id) {
@@ -585,20 +578,40 @@ fn last_receive_index(state: &mut super::ManagerState, id: &str) -> Option<u32> 
     }
 }
 
-/// The furthest receive index any chosen copy of `wallet` in the backup
-/// handed out: a backup may hold one wallet twice, and only one copy is
-/// restored.
-fn furthest_handed_out(
-    payload: &BackupPayload,
-    chosen: &BTreeSet<usize>,
-    wallet: &BackupWallet,
-) -> Option<u32> {
-    chosen
+/// The furthest receive index any copy of `wallet` in the backup handed
+/// out: a backup may hold one wallet twice, and only one copy is
+/// restored, whichever were chosen.
+fn furthest_handed_out(payload: &BackupPayload, wallet: &BackupWallet) -> Option<u32> {
+    payload
+        .wallets
         .iter()
-        .map(|&index| &payload.wallets[index])
         .filter(|copy| copy.network == wallet.network && copy.kind == wallet.kind)
         .filter_map(|copy| copy.last_receive_index)
         .max()
+}
+
+/// The descriptor wallets of the vault that `payload` holds too, by id,
+/// with the furthest receive address any of its copies says was handed
+/// out ([`furthest_handed_out`]). A wallet with a single address has
+/// nothing to catch up.
+fn watched_handed_out(vault: &VaultPayload, payload: &BackupPayload) -> Vec<(String, u32)> {
+    let mut found: Vec<(String, u32)> = Vec::new();
+    for wallet in &payload.wallets {
+        let Some(last) = wallet.last_receive_index else {
+            continue;
+        };
+        let Some(record) = find_watched(vault, wallet.network, &wallet.kind) else {
+            continue;
+        };
+        if !matches!(record.meta.kind, WalletKind::Descriptors { .. }) {
+            continue;
+        }
+        match found.iter_mut().find(|(id, _)| *id == record.meta.id) {
+            Some((_, furthest)) => *furthest = (*furthest).max(last),
+            None => found.push((record.meta.id.clone(), last)),
+        }
+    }
+    found
 }
 
 /// Reveals the receive addresses of a restored wallet up to `last`, the

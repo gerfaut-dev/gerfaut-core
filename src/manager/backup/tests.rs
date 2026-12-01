@@ -207,6 +207,12 @@ async fn a_restored_wallet_keeps_the_addresses_handed_out_before() {
     )
     .unwrap();
     assert_eq!(opened.wallets[0].last_receive_index, Some(5));
+    // The name every later version reads it back by.
+    assert!(
+        serde_json::to_string(&opened.wallets[0])
+            .unwrap()
+            .contains(r#""last_receive_index":5"#)
+    );
 
     let reader = manager(dir.path().join("reader").as_path()).await;
     let report = reader
@@ -232,14 +238,35 @@ async fn a_restored_wallet_keeps_the_addresses_handed_out_before() {
     );
 }
 
-/// The device that restores may watch the wallet already: it is skipped,
-/// and still brought up to the addresses the other device handed out,
-/// never back below its own. Of two copies of one wallet in a backup,
-/// the one that went further counts.
-#[tokio::test]
-async fn a_watched_wallet_catches_up_with_the_backup_and_never_goes_back() {
-    let dir = tempfile::tempdir().unwrap();
-    let manager = manager(dir.path()).await;
+/// A vault that watches "Behind" (address 2 handed out) and "Ahead"
+/// (address 30), and a backup from another device that holds both, with
+/// "Behind" twice (4 and 9) and "Ahead" at 7, then a wallet the vault
+/// does not watch, "Other", last: the backup's index 3, the one the apps
+/// ask for, since they never offer a wallet already watched.
+async fn watched_and_further_backup(dir: &std::path::Path) -> (WalletManager, String, String) {
+    let other = manager(dir.join("other").as_path()).await;
+    other
+        .add_wallet(
+            "Other",
+            &parse_input(&format!("wpkh({TPUB}/2/*)")).unwrap(),
+            Network::Signet,
+        )
+        .await
+        .unwrap();
+    let theirs = backup::open(
+        &backup::decode_source(
+            &other
+                .export_backup(&BackupOptions::default(), BACKUP_PASSWORD)
+                .await
+                .unwrap()
+                .data,
+        )
+        .unwrap(),
+        BACKUP_PASSWORD,
+    )
+    .unwrap();
+
+    let manager = manager(dir.join("vault").as_path()).await;
     let behind = manager
         .add_wallet(
             "Behind",
@@ -277,25 +304,26 @@ async fn a_watched_wallet_catches_up_with_the_backup_and_never_goes_back() {
         ..mine.wallets[at].clone()
     };
     let payload = BackupPayload {
-        wallets: vec![copy(0, 4), copy(0, 9), copy(1, 7)],
+        wallets: vec![
+            copy(0, 4),
+            copy(0, 9),
+            copy(1, 7),
+            theirs.wallets[0].clone(),
+        ],
         ..mine.clone()
     };
     let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
-    let report = manager
-        .import_backup(&text, BACKUP_PASSWORD, &ImportChoices::default())
-        .await
-        .unwrap();
-    assert!(report.added.is_empty());
-    assert_eq!(report.skipped, 3);
+    (manager, text, behind.id)
+}
 
-    // As far as each wallet went, read back from a fresh open of the vault.
-    drop(manager);
-    let manager = crate::manager::tests::support::manager(dir.path()).await;
+/// How far each wallet of `manager` handed out receive addresses, by
+/// name, as its own backup says.
+async fn handed_out(manager: &WalletManager) -> Vec<(String, Option<u32>)> {
     let bundle = manager
         .export_backup(&BackupOptions::default(), BACKUP_PASSWORD)
         .await
         .unwrap();
-    let went: Vec<(String, Option<u32>)> = backup::open(
+    backup::open(
         &backup::decode_source(&bundle.data).unwrap(),
         BACKUP_PASSWORD,
     )
@@ -303,13 +331,65 @@ async fn a_watched_wallet_catches_up_with_the_backup_and_never_goes_back() {
     .wallets
     .into_iter()
     .map(|w| (w.name, w.last_receive_index))
-    .collect();
+    .collect()
+}
+
+/// The device that restores may watch a wallet of the backup already: it
+/// is skipped, never offered, and still brought up to the addresses the
+/// other device handed out, never back below its own. Of two copies of
+/// one wallet in a backup, the one that went further counts.
+#[tokio::test]
+async fn a_watched_wallet_catches_up_with_the_backup_and_never_goes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, text, _) = watched_and_further_backup(dir.path()).await;
+    let only_other = ImportChoices {
+        indexes: Some(vec![3]),
+        ..ImportChoices::default()
+    };
+    let report = manager
+        .import_backup(&text, BACKUP_PASSWORD, &only_other)
+        .await
+        .unwrap();
+    assert_eq!(report.added.len(), 1);
+    assert_eq!(report.skipped, 3);
+
+    // As far as each wallet went, read back from a fresh open of the vault.
+    drop(manager);
+    let manager = crate::manager::tests::support::manager(dir.path().join("vault").as_path()).await;
     assert_eq!(
-        went,
+        handed_out(&manager).await,
         vec![
             ("Behind".to_owned(), Some(9)),
-            ("Ahead".to_owned(), Some(30))
+            ("Ahead".to_owned(), Some(30)),
+            ("Other".to_owned(), None),
         ]
+    );
+}
+
+/// A restore whose save fails catches nothing up: the watched wallet
+/// offers the addresses it offered before, in this session and the next.
+#[tokio::test]
+async fn a_failed_restore_leaves_a_watched_wallet_where_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    let (manager, text, behind) = watched_and_further_backup(dir.path()).await;
+    manager.state.lock().await.vault.fail_saves(true);
+    manager
+        .import_backup(&text, BACKUP_PASSWORD, &ImportChoices::default())
+        .await
+        .unwrap_err();
+    let first_unrevealed = |entries: Vec<crate::wallet::snapshot::AddressEntry>| {
+        entries.into_iter().find(|e| !e.revealed).map(|e| e.index)
+    };
+    assert_eq!(
+        first_unrevealed(manager.receive_addresses(&behind, 10).await.unwrap()),
+        Some(3)
+    );
+    manager.state.lock().await.vault.fail_saves(false);
+    drop(manager);
+    let manager = crate::manager::tests::support::manager(dir.path().join("vault").as_path()).await;
+    assert_eq!(
+        first_unrevealed(manager.receive_addresses(&behind, 10).await.unwrap()),
+        Some(3)
     );
 }
 
