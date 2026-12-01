@@ -566,6 +566,48 @@ async fn the_automatic_backend_through_tor_never_falls_back_to_the_clear() {
     );
 }
 
+/// The automatic backend through Tor is turned on only where an
+/// operator publishes an onion, and says what it reaches by its onion
+/// host, never a host in the clear.
+#[tokio::test]
+async fn the_automatic_backend_through_tor_exists_only_with_an_onion() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let over_tor = BackendConfig::Public {
+        server: None,
+        tor: true,
+    };
+    let refusal = manager
+        .set_backend(Network::Regtest, over_tor.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refusal.to_string(),
+        "invalid backend: no public server over Tor on regtest"
+    );
+    assert!(
+        !manager
+            .settings()
+            .await
+            .backends
+            .contains_key(&Network::Regtest)
+    );
+
+    manager
+        .set_backend(Network::Mainnet, over_tor.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        manager.settings().await.backends[&Network::Mainnet],
+        over_tor
+    );
+    let label = over_tor.label(Network::Mainnet);
+    assert!(
+        crate::chain::is_onion(&format!("http://{label}/")),
+        "{label}"
+    );
+}
+
 #[tokio::test]
 async fn an_onion_backend_without_tor_fails_before_any_connection() {
     let dir = tempfile::tempdir().unwrap();

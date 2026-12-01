@@ -568,6 +568,13 @@ fn chain() -> Vec<Fixture> {
             },
         ),
         (
+            "public_rotation_tor",
+            BackendConfig::Public {
+                server: None,
+                tor: true,
+            },
+        ),
+        (
             "public_one",
             BackendConfig::Public {
                 server: Some(esplora.id.clone()),

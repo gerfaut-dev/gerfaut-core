@@ -63,6 +63,16 @@ impl WalletManager {
     pub async fn set_backend(&self, network: Network, config: BackendConfig) -> CoreResult<()> {
         let result: CoreResult<()> = async {
             let config = config.canonical()?;
+            let over_tor = BackendConfig::Public {
+                server: None,
+                tor: true,
+            };
+            if config == over_tor && chain::public::onion_rotation(network).is_empty() {
+                return Err(CoreError::InvalidInput {
+                    kind: "backend",
+                    detail: format!("no public server over Tor on {network}"),
+                });
+            }
             self.state.lock().await.commit(|payload| {
                 payload.settings.backends.insert(network, config);
                 Ok(())

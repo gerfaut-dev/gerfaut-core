@@ -94,6 +94,15 @@ impl BackendConfig {
     /// the host, never a full URL with potential credentials.
     pub fn label(&self, network: Network) -> String {
         match self {
+            // Through Tor, the onion first tried: never a host in the
+            // clear, which nothing of it reaches.
+            BackendConfig::Public {
+                server: None,
+                tor: true,
+            } => public::onion_rotation(network)
+                .first()
+                .and_then(|url| host_of(url))
+                .unwrap_or_else(|| "public esplora over tor".to_owned()),
             BackendConfig::Public { server, .. } => server
                 .as_deref()
                 .and_then(|id| public::find(network, id))
