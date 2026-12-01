@@ -2075,10 +2075,16 @@ impl Hub {
 
     /// Whether a server is being left alone, and until when.
     fn shunned_until(&self, endpoint: &Endpoint) -> Option<Instant> {
+        let now = Instant::now();
+        let named = self
+            .paces
+            .get(endpoint)
+            .and_then(|pace| pace.passed_over_until(now));
         self.shunned
             .get(endpoint)
             .copied()
-            .filter(|until| *until > Instant::now())
+            .max(named)
+            .filter(|until| *until > now)
     }
 
     /// Waits out a delay, or for ever without one, while commands and

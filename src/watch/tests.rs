@@ -3001,6 +3001,22 @@ fn a_server_that_limits_the_rate_is_polled_less_often() {
     assert_eq!(poll::Pace::default().first_wait(now), Duration::ZERO);
 }
 
+/// A server that names a wait longer than the slowest pace is passed
+/// over until that wait is down to the slowest pace; one that names a
+/// shorter wait is waited for.
+#[test]
+fn a_server_that_names_a_long_wait_is_passed_over_meanwhile() {
+    let now = Instant::now();
+    let mut pace = poll::Pace::default();
+    pace.limited(Duration::from_secs(600), now);
+    assert_eq!(pace.passed_over_until(now), None);
+    let day = Duration::from_secs(24 * 60 * 60);
+    pace.limited(day, now);
+    let until = now + day - Duration::from_secs(600);
+    assert_eq!(pace.passed_over_until(now), Some(until));
+    assert_eq!(pace.passed_over_until(until), None);
+}
+
 /// The pace of the rounds is the server's, not a session's: a session
 /// that ends, here after each round, leaves the next round where it
 /// set it, and the next session asks nothing of the server before.
