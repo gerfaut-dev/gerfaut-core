@@ -1217,6 +1217,40 @@ mod servers {
         );
     }
 
+    /// The same with headers: a server that answers them out of order and
+    /// refuses one of a batch leaves only that confirmation unsure.
+    #[tokio::test]
+    async fn a_header_refused_out_of_order_leaves_only_its_confirmation_unsure() {
+        let payments: Vec<(Transaction, Transaction)> = (1..=2u8)
+            .map(|n| {
+                let parent = transaction(&[nowhere(n, 0)], &[(&script(9), 60_000)]);
+                let payment = transaction(
+                    &[OutPoint::new(parent.compute_txid(), 0)],
+                    &[(&ours(), 50_000)],
+                );
+                (parent, payment)
+            })
+            .collect();
+        let txids: Vec<Txid> = payments.iter().map(|(_, tx)| tx.compute_txid()).collect();
+        for refused in 0..2u32 {
+            let server = signet().await;
+            for (parent, payment) in &payments {
+                server.add_tx(parent);
+                server.add_tx(payment);
+            }
+            server.set_history(&ours(), &[(txids[0], 90), (txids[1], 91)]);
+            {
+                let mut state = server.state.lock().unwrap();
+                state.out_of_order = Some("blockchain.block.header");
+                state.refused_headers.insert(90 + refused);
+            }
+            let synced = electrum_sync(&server, Network::Signet).await.unwrap();
+            let proven: Vec<Txid> = anchored(&synced).iter().map(|(txid, ..)| *txid).collect();
+            let kept = 1 - refused as usize;
+            assert_eq!(proven, [txids[kept]], "header {} refused", 90 + refused);
+        }
+    }
+
     /// A server that answers merkle branches out of order and refuses one
     /// of a batch: the refusal is met as one, each branch is asked alone,
     /// and only the refused confirmation is left unsure. Each of the two
