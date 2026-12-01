@@ -1884,3 +1884,47 @@ async fn the_preview_refuses_what_the_engine_refuses() {
     let left_out: Vec<_> = report.refused.iter().map(|r| r.index).collect();
     assert_eq!(left_out, vec![0, 1]);
 }
+
+/// A backup whose wallet carries a longer name than an app lets anyone
+/// type restores, under the name cut short.
+#[tokio::test]
+async fn a_long_name_in_a_backup_restores_cut_short() {
+    let long = "Savings ".repeat(40);
+    let payload = BackupPayload {
+        version: BACKUP_VERSION,
+        created_at: 1_756_000_000,
+        wallets: vec![BackupWallet {
+            name: long.clone(),
+            network: Network::Signet,
+            kind: WalletKind::SingleAddress {
+                address: ADDRESS.to_owned(),
+            },
+            gap_limit: 20,
+            labels: Default::default(),
+            created_at: 1_755_000_000,
+            live_pinned: false,
+            icon: WalletIcon::default(),
+            last_receive_index: None,
+        }],
+        backends: None,
+        electrum_certs: None,
+        gap_limit: None,
+    };
+    let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let cut: String = long
+        .chars()
+        .take(crate::manager::wallets::MAX_NAME_CHARS)
+        .collect();
+    let preview = manager
+        .preview_backup(&text, BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    assert_eq!(preview.wallets[0].name, cut.trim_end());
+    let report = manager
+        .import_backup(&text, BACKUP_PASSWORD, &ImportChoices::default())
+        .await
+        .unwrap();
+    assert_eq!(report.added[0].name, cut.trim_end());
+}

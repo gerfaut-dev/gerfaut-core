@@ -653,10 +653,25 @@ fn without(value: &str, named: &dyn Fn(&str) -> bool) -> Option<String> {
     }
 }
 
+/// Characters a wallet's name keeps at most.
+pub const MAX_NAME_CHARS: usize = 64;
+
 /// The name a wallet is kept under: the one given, without the spaces
-/// around it. A wallet needs one, whether it is added, renamed or restored.
-pub(super) fn clean_name(name: &str) -> CoreResult<&str> {
+/// around it, cut after [`MAX_NAME_CHARS`] characters. A longer name is
+/// shortened rather than refused, so that a backup restores whatever
+/// names it holds.
+pub(super) fn bounded_name(name: &str) -> &str {
     let name = name.trim();
+    match name.char_indices().nth(MAX_NAME_CHARS) {
+        Some((cut, _)) => name[..cut].trim_end(),
+        None => name,
+    }
+}
+
+/// [`bounded_name`], which a wallet needs, whether it is added, renamed
+/// or restored.
+pub(super) fn clean_name(name: &str) -> CoreResult<&str> {
+    let name = bounded_name(name);
     if name.is_empty() {
         return Err(CoreError::InvalidInput {
             kind: "wallet name",

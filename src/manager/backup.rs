@@ -17,7 +17,7 @@ use crate::now_secs;
 use crate::store::{Settings, VaultPayload, WalletRecord};
 use crate::wallet::meta::{MAX_GAP_LIMIT, MIN_GAP_LIMIT, WalletKind};
 
-use super::wallets::clean_name;
+use super::wallets::{bounded_name, clean_name};
 use super::{
     WalletManager, check_material, engine_for, ensure_engine, find_record, find_record_mut,
     find_watched, fresh_meta, record_with,
@@ -129,7 +129,7 @@ impl WalletManager {
                     let wallet = &payload.wallets[index];
                     BackupWalletPreview {
                         index: index as u32,
-                        name: wallet.name.clone(),
+                        name: bounded_name(&wallet.name).to_owned(),
                         network: wallet.network,
                         kind: wallet.kind.clone(),
                         already_watched: matches!(fate, Fate::Watched),
@@ -211,7 +211,7 @@ impl WalletManager {
             let mut refused = Vec::new();
             for (index, fate) in plan.wallets {
                 let wallet = &payload.wallets[index];
-                let name = wallet.name.trim();
+                let name = bounded_name(&wallet.name);
                 match fate {
                     Fate::Watched => skipped += 1,
                     Fate::Restored(mut engine) => {
