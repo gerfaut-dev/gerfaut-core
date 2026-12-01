@@ -29,7 +29,7 @@ const ELECTRUM: &str = "ssl://electrum.example.org:50002";
 const FINGERPRINT: &str = "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89";
 
 #[test]
-#[ignore]
+#[ignore = "writes the fixtures; runs once in a v0.1.0 checkout"]
 fn make_v0_1_0_fixtures() {
     let out = PathBuf::from(std::env::var("GERFAUT_FIXTURES_OUT").expect("GERFAUT_FIXTURES_OUT"));
     let data = out.join("data");

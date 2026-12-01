@@ -294,19 +294,63 @@ pub(crate) const SERVER_WORDS_MAX: usize = 200;
 
 /// What a server wrote, a refusal or an error, kept to what a screen may
 /// show it as: one line of 200 characters at most, an ellipsis past them,
-/// without the control characters that break a line or the marks that
+/// without the control characters that break a line, the marks that
 /// turn the text around them
-/// ([`crate::wallet::tx_extras::is_bidi_control`]). Anyone who runs a
-/// server writes them, and they end up on a screen beside amounts.
+/// ([`crate::wallet::tx_extras::is_bidi_control`]), or the characters
+/// that show nothing or stack on the one before them
+/// ([`is_unseen_or_stacked`]). Anyone who runs a server writes them, and
+/// they end up on a screen beside amounts.
 pub(crate) fn server_words(text: &str) -> String {
-    let mut kept = text
-        .chars()
-        .filter(|c| !c.is_control() && !crate::wallet::tx_extras::is_bidi_control(*c));
+    let mut kept = text.chars().filter(|c| {
+        !c.is_control()
+            && !crate::wallet::tx_extras::is_bidi_control(*c)
+            && !is_unseen_or_stacked(*c)
+    });
     let mut short: String = kept.by_ref().take(SERVER_WORDS_MAX).collect();
     if kept.next().is_some() {
         short.push('\u{2026}');
     }
     short
+}
+
+/// The characters that format text without showing (soft hyphen,
+/// zero-width spaces and joiners, invisible operators, byte-order mark,
+/// tags), and the marks that combine with the character before them,
+/// which a server can pile up past the line it is shown on.
+const UNSEEN_OR_STACKED: &[(char, char)] = &[
+    ('\u{00AD}', '\u{00AD}'),
+    ('\u{0300}', '\u{036F}'),
+    ('\u{0483}', '\u{0489}'),
+    ('\u{0600}', '\u{0605}'),
+    ('\u{06DD}', '\u{06DD}'),
+    ('\u{070F}', '\u{070F}'),
+    ('\u{0890}', '\u{0891}'),
+    ('\u{08E2}', '\u{08E2}'),
+    ('\u{180B}', '\u{180F}'),
+    ('\u{1AB0}', '\u{1AFF}'),
+    ('\u{1DC0}', '\u{1DFF}'),
+    ('\u{200B}', '\u{200F}'),
+    ('\u{2060}', '\u{2064}'),
+    ('\u{206A}', '\u{206F}'),
+    ('\u{20D0}', '\u{20FF}'),
+    ('\u{FE00}', '\u{FE0F}'),
+    ('\u{FE20}', '\u{FE2F}'),
+    ('\u{FEFF}', '\u{FEFF}'),
+    ('\u{FFF9}', '\u{FFFB}'),
+    ('\u{110BD}', '\u{110BD}'),
+    ('\u{110CD}', '\u{110CD}'),
+    ('\u{13430}', '\u{1343F}'),
+    ('\u{1BCA0}', '\u{1BCA3}'),
+    ('\u{1D173}', '\u{1D17A}'),
+    ('\u{E0000}', '\u{E007F}'),
+    ('\u{E0100}', '\u{E01EF}'),
+];
+
+/// Whether a character is one of [`UNSEEN_OR_STACKED`].
+fn is_unseen_or_stacked(c: char) -> bool {
+    UNSEEN_OR_STACKED
+        .iter()
+        .any(|(first, last)| (*first..=*last).contains(&c))
 }
 
 /// What every HTTP client of the core is built from: one that takes no
@@ -477,6 +521,32 @@ pub(crate) fn height_limit(network: Network, now: u64) -> u32 {
         .max(WRITTEN_AFTER)
         .saturating_sub(u64::from(genesis.header.time));
     u32::try_from(elapsed / FASTEST_BLOCK_SECS).unwrap_or(u32::MAX)
+}
+
+/// The least time a tip proven at a moment is given to grow from it,
+/// in seconds: a year. The moment is the device's clock at the sync
+/// that proved it, and a clock may have been ahead then, or set back
+/// since: a year of blocks at one a minute is some ten years of the
+/// real chain.
+const PROVEN_TIP_SLACK_SECS: u64 = 365 * 24 * 3_600;
+
+/// The highest block a chain of `network` can have reached at `now`,
+/// knowing that a sync proved `height` its tip at `at`, both in unix
+/// seconds: one block a minute since then, ten times any pace there
+/// is, and never less than a year of them ([`PROVEN_TIP_SLACK_SECS`]),
+/// so that a device left off for months, or a clock gone wrong, still
+/// reads the blocks found meanwhile. Never above [`height_limit`].
+/// Mainnet alone binds a tip to its height ([`proof::height`]): on the
+/// other networks the tip of a sync is a server's word, and the limit
+/// stays [`height_limit`].
+pub(crate) fn height_limit_from(network: Network, height: u32, at: u64, now: u64) -> u32 {
+    let limit = height_limit(network, now);
+    if network != Network::Mainnet {
+        return limit;
+    }
+    let elapsed = now.saturating_sub(at).max(PROVEN_TIP_SLACK_SECS);
+    let margin = u32::try_from(elapsed / FASTEST_BLOCK_SECS).unwrap_or(u32::MAX);
+    height.saturating_add(margin).min(limit)
 }
 
 pub(crate) use proof::has_proof_of_work;
@@ -1460,6 +1530,36 @@ pub(crate) async fn fetch_address_history(
 mod tests {
     use super::*;
 
+    /// A server's words lose what shows nothing and what stacks on the
+    /// character before it, and keep the letters around them, accented
+    /// ones written as one character included.
+    #[test]
+    fn a_servers_words_keep_only_what_shows_on_its_line() {
+        let unseen = [
+            '\u{00AD}',
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{FEFF}',
+            '\u{E0001}',
+            '\u{E0041}',
+            '\u{E007F}',
+        ];
+        for c in unseen {
+            assert_eq!(server_words(&format!("a{c}b")), "ab", "{:X}", c as u32);
+        }
+        let stacked = [
+            '\u{0300}', '\u{036F}', '\u{1AB0}', '\u{1DC0}', '\u{20D0}', '\u{FE20}', '\u{FE0F}',
+        ];
+        for c in stacked {
+            let piled: String = std::iter::repeat_n(c, 50).collect();
+            assert_eq!(server_words(&format!("Z{piled}!")), "Z!", "{:X}", c as u32);
+        }
+        assert_eq!(server_words("café déjà"), "café déjà");
+    }
+
     /// What tells a client that reads the environment's proxy from one
     /// that does not, whatever this machine's environment holds.
     #[test]
@@ -2078,6 +2178,40 @@ mod tests {
             assert!(height_limit(network, 0) > 1_000_000, "{network}");
         }
         assert_eq!(height_limit(Network::Regtest, now), u32::MAX);
+    }
+
+    /// From a mainnet tip a sync proved, the highest tip is a year of
+    /// blocks at one a minute past it, more the longer since, and never
+    /// past what the clock alone allows. Elsewhere, the clock alone.
+    #[test]
+    fn a_proven_tip_bounds_the_tips_after_it() {
+        const YEAR: u64 = 365 * 24 * 3600;
+        let now = 1_790_812_800 + YEAR;
+        let tip = 950_000;
+        let bound = height_limit_from(Network::Mainnet, tip, now, now);
+        assert_eq!(bound, tip + 525_600);
+        assert!(bound < 9_000_000);
+        // Off for two years: more room, two years of blocks a minute.
+        let later = height_limit_from(Network::Mainnet, tip, now, now + 2 * YEAR);
+        assert_eq!(later, tip + 2 * 525_600);
+        // Proven by a clock far ahead, now set right: still a year.
+        assert_eq!(
+            height_limit_from(Network::Mainnet, tip, now + 5 * YEAR, now),
+            tip + 525_600
+        );
+        // A stamp written before heights were proven is no tighter than
+        // the clock.
+        assert_eq!(
+            height_limit_from(Network::Mainnet, u32::MAX, now, now),
+            height_limit(Network::Mainnet, now)
+        );
+        for network in [Network::Signet, Network::Testnet4, Network::Regtest] {
+            assert_eq!(
+                height_limit_from(network, tip, now, now),
+                height_limit(network, now),
+                "{network}"
+            );
+        }
     }
 
     /// A mainnet header is held to the work its target asks for; a signet

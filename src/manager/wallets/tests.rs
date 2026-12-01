@@ -1015,3 +1015,24 @@ async fn a_payment_within_the_gap_limit_goes_with_its_wallet() {
     manager.remove_wallet(&cold.id).await.unwrap();
     assert!(manager.recent_broadcasts(Network::Signet).await.is_empty());
 }
+
+/// A long name is cut on a character, not refused, added or renamed.
+#[tokio::test]
+async fn a_long_name_is_cut_after_its_last_kept_character() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let parsed = parse_input(MULTIPATH).unwrap();
+    let kept = "é".repeat(MAX_NAME_CHARS);
+    let meta = manager
+        .add_wallet(&format!("{kept}ü and more"), &parsed, Network::Signet)
+        .await
+        .unwrap();
+    assert_eq!(meta.name, kept);
+
+    let spaced = format!("{} b", "a".repeat(MAX_NAME_CHARS - 1));
+    manager.rename_wallet(&meta.id, &spaced).await.unwrap();
+    assert_eq!(
+        manager.list_wallets(None).await[0].name,
+        "a".repeat(MAX_NAME_CHARS - 1)
+    );
+}

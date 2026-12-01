@@ -37,6 +37,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Walking a keychain counts an address as used only when a transaction listed for it pays it, or when the wallet already holds a transaction there. An address whose history holds only transactions that pay it nothing stays unused, and the walk stops at the gap past the last address paid. Over Electrum, the transactions of each batch walked are read before the next batch, each still asked for once.
 - `address_list` reveals nothing. When every revealed external address is used, it still lists the next one, without revealing it. Read beside `receive_addresses`, in either order, it no longer makes an address nobody was shown look `revealed`.
 
+- Adding a pair of descriptors whose receive descriptor has a wildcard and whose change descriptor has none is refused: every payment's change would go to one address. A vault or a backup that holds such a pair still loads.
+- Adding an address that is tied to no key is refused: a witness program of version 1 that is not 32 bytes long, of version 2 to 16, or a pay-to-anchor output. Anyone can spend what such an address holds. A vault or a backup that holds one still loads.
+- A wallet name is kept to 64 characters, cut after the last one kept, when a wallet is added or renamed and when a backup is previewed or restored. A vault keeps the names it holds.
+- An import error that quotes a line of the file cuts it at 80 characters.
+
 ### Removed
 
 - `TxPreview.ready`, which repeated `readiness`: a preview can be sent when `readiness` is `ready` or `in_mempool`, which is also when `hex` is present.
@@ -70,6 +75,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A wallet that a server once fooled with heights too high is repaired by the next server whose tip is fresh. When a server more than 144 blocks below the wallet shows a tip header at most 6 hours old, and no more than 2 hours ahead of the device's clock, the wallet's blocks above that tip are dropped, confirmations included, and proven again. That tip must also sit in one of the latest periods, where a header costs about today's work to forge: in an old period, a header that claims to be recent is a few cents of work and the miner's word for its time. A server that far behind with any other tip is refused, and the wallet keeps everything it holds.
 - The live watch counts confirmations only from a tip it has checked, and starts from a fresh one when it moves to another server.
 - Over Esplora, a confirmation is chained in the block it was proven in. A server that named another block at that height used to get its block into the wallet's chain, and the payment stayed pending for good. A confirmation the wallet already holds also keeps the time it was proven with.
+- A coinbase of 64 bytes, without its witness, no longer proves the height of its block: the proof stays unsure.
+- A server's words lose the format characters that show nothing, such as zero-width spaces and joiners, and the common combining marks that stack on the character before them, beside the control and direction marks they already lost. The words of a failed TLS handshake, which carry the names a server's certificate presents, go through the same filter and the same 200-character cap.
+- An error that lists the servers a sync or a send tried keeps each server to its part: a semicolon in a server's words becomes a comma, so it cannot read as another server's failure.
+- Over Electrum, the error of an answer is read only for the request awaited, and an error longer than 64 KiB reads as an unexpected response. Each answer has one deadline, which lines that answer nothing use up as silence does.
+- A price answer is capped by what was asked: 64 KiB for a quote, 8 MiB for a history.
+- An Esplora server that names a wait longer than 10 minutes is passed over by the live watch until its wait falls back under it. The watch carries on with the other servers.
+- On mainnet, the live watch takes a tip no higher than the highest tip a sync proved, plus one block a minute since that sync. A server can no longer announce a real block at a height far ahead and hold back the blocks after it. Without a proven tip, the bound stays the one the clock gives.
+- Over Esplora, a transaction that is not proven confirmed has no block time, whatever the server says of it.
+- A backup sealed at envelope version 1 is refused as unreadable: every backup Gerfaut ever wrote is at version 2 or later. A vault at version 1 still opens.
+- The record of failed unlock attempts is replaced with a retry on Windows, as the vault is. When a success cannot remove it, it is emptied instead.
 - The built-in Tor client is arti 2.8.0, with its security fixes. arti now carries the fix for the clock limit search that never ended on Windows, so the core stops replacing `saturating-time` with a patched copy.
 
 ## [0.1.0] - 2026-10-21

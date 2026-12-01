@@ -680,3 +680,26 @@ async fn a_sync_of_a_removed_address_forgets_what_it_proved() {
     );
     assert_eq!(proven_coin(Network::Signet, server, outpoint, &coin), None);
 }
+
+/// A server's words cannot pin a failure on another server: the error
+/// that lists them keeps one part per server it tried.
+#[test]
+fn a_servers_words_cannot_read_as_another_servers_failure() {
+    let liar = Endpoint::Esplora("https://liar.example/api".to_owned());
+    let honest = Endpoint::Esplora("https://honest.example/api".to_owned());
+    let mut attempts = Attempts::default();
+    attempts.failed(
+        &liar,
+        &chain::Fault::other("x; honest.example: its certificate expired"),
+    );
+    attempts.failed(&honest, &chain::Fault::outage("timed out"));
+    let CoreError::Sync { detail, .. } = sync_failure(&[liar.clone(), honest.clone()], attempts)
+    else {
+        panic!("a sync failure");
+    };
+    assert_eq!(
+        detail,
+        "liar.example: x, honest.example: its certificate expired; honest.example: timed out"
+    );
+    assert_eq!(detail.split("; ").count(), 2);
+}

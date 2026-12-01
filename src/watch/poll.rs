@@ -85,6 +85,16 @@ impl Pace {
         self.not_before = Some(now + pause);
     }
 
+    /// Until when the server is passed over: while the wait it named
+    /// runs longer than [`SLOWEST`], the watch reads another server
+    /// rather than wait on this one, and comes back to it when that
+    /// wait is down to the slowest pace.
+    pub(super) fn passed_over_until(&self, now: Instant) -> Option<Instant> {
+        self.not_before
+            .filter(|until| until.saturating_duration_since(now) > SLOWEST)
+            .map(|until| until - SLOWEST)
+    }
+
     /// How long a session that opens at `now` waits before it asks the
     /// server anything: until the round the last wait set, and the end
     /// of the wait the server named.
@@ -413,6 +423,15 @@ pub(super) async fn run(hub: &mut Hub, endpoint: &Endpoint, base: &str) -> Exit 
                     return Exit::Lost(detail);
                 }
             }
+        }
+        // A wait longer than the slowest pace ends the session: the
+        // watch goes on with another server meanwhile.
+        if hub
+            .pace(endpoint)
+            .passed_over_until(Instant::now())
+            .is_some()
+        {
+            return Exit::Refused(format!("{label}: the server asked to be left alone"));
         }
         // The next round, set before the session may end: the next
         // session keeps to it.

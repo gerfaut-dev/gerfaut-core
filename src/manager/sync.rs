@@ -942,8 +942,20 @@ impl<'a> Attempts<'a> {
             chain::FaultKind::FalseProof => self.false_proof = true,
             chain::FaultKind::Other => {}
         }
-        self.said.push(format!("{}: {fault}", endpoint.label()));
+        self.said.push(format!(
+            "{}: {}",
+            endpoint.label(),
+            one_part(&fault.to_string())
+        ));
     }
+}
+
+/// One server's part of an error that lists several, kept from reading
+/// as two: the parts are joined by `"; "`, so a server that wrote
+/// `"x; other-host: its certificate expired"` would pin a failure on a
+/// server it does not run. Its semicolons become commas.
+pub(super) fn one_part(text: &str) -> String {
+    text.replace(';', ",")
 }
 
 /// How long a server that failed while a later one answered is first

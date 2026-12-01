@@ -357,10 +357,14 @@ pub(crate) fn client_through(proxy: Option<&str>) -> CoreResult<reqwest::Client>
         .map_err(|e| CoreError::Internal(format!("http client: {e}")))
 }
 
-/// One GET for a JSON answer, through `proxy` when there is one. A
-/// failure says what kind it is, which is what decides how long the
-/// source is left alone.
-async fn get_json(url: &str, proxy: Option<&str>) -> Result<serde_json::Value, Failure> {
+/// One GET for a JSON answer of `max` bytes at most, through `proxy`
+/// when there is one. A failure says what kind it is, which is what
+/// decides how long the source is left alone.
+async fn get_json(
+    url: &str,
+    proxy: Option<&str>,
+    max: usize,
+) -> Result<serde_json::Value, Failure> {
     let client = client_through(proxy).map_err(|e| refused(e.to_string()))?;
     let mut response = client.get(url).send().await.map_err(unreachable)?;
     let status = response.status();
@@ -384,7 +388,7 @@ async fn get_json(url: &str, proxy: Option<&str>) -> Result<serde_json::Value, F
     // body is cut off, not held whole.
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(unreachable)? {
-        if body.len() + chunk.len() > MAX_ANSWER {
+        if body.len() + chunk.len() > max {
             return Err(refused("the answer is far too large".to_owned()));
         }
         body.extend_from_slice(&chunk);
@@ -416,9 +420,13 @@ impl From<Failure> for CoreError {
     }
 }
 
-/// Largest price answer read: the whole history mempool.space serves in
-/// one currency fits many times over.
-const MAX_ANSWER: usize = 32 << 20;
+/// Largest answer read for a price: a few hundred bytes, every currency
+/// a source serves included.
+const SPOT_MAX: usize = 64 << 10;
+/// Largest answer read for a history: the whole of mempool.space's in
+/// one currency, about 1.5 MiB late in 2026 and growing by some 400 KiB
+/// a year, fits five times over; CoinGecko's year is some 40 KiB.
+const HISTORY_MAX: usize = 8 << 20;
 
 fn price_error(detail: String) -> CoreError {
     CoreError::Sync {
@@ -485,12 +493,13 @@ pub(crate) async fn fetch_price(
                     endpoints.coingecko
                 ),
                 proxy,
+                SPOT_MAX,
             )
             .await?;
             value["bitcoin"][&code].as_f64().ok_or_else(shape)?
         }
         PriceSource::MempoolSpace => {
-            let value = get_json(&format!("{}/prices", endpoints.mempool), proxy).await?;
+            let value = get_json(&format!("{}/prices", endpoints.mempool), proxy, SPOT_MAX).await?;
             value[currency.code()].as_f64().ok_or_else(shape)?
         }
     };
@@ -559,6 +568,7 @@ pub(crate) async fn fetch_price_history(
                     endpoints.coingecko
                 ),
                 proxy,
+                HISTORY_MAX,
             )
             .await?;
             parse_coingecko_history(&value).map_err(|e| refused(e.to_string()))?
@@ -663,7 +673,12 @@ async fn mempool_series(
     if let Some(series) = MEMPOOL_SERIES.fresh(currency, now) {
         return Ok(series);
     }
-    let value = get_json(&mempool_history_url(&endpoints.mempool, currency), proxy).await?;
+    let value = get_json(
+        &mempool_history_url(&endpoints.mempool, currency),
+        proxy,
+        HISTORY_MAX,
+    )
+    .await?;
     let series = std::sync::Arc::new(
         parse_mempool_history(&value, currency).map_err(|e| refused(e.to_string()))?,
     );
@@ -724,6 +739,35 @@ fn thin_series(points: Vec<PricePoint>, max: usize) -> Vec<PricePoint> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An answer of 100 KiB is far more than a price and well within a
+    /// history: read as the second, refused as the first.
+    #[tokio::test]
+    async fn an_answer_is_held_to_what_was_asked() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let body = format!(r#"{{"EUR": 1, "pad": "{}"}}"#, "x".repeat(100 << 10));
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut asked = [0u8; 4096];
+                let _ = stream.read(&mut asked).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(body.as_bytes()).await;
+            }
+        });
+        let url = format!("http://{address}/prices");
+        let spot = get_json(&url, None, SPOT_MAX).await.unwrap_err();
+        assert_eq!(spot.kind, TroubleKind::Refused);
+        assert_eq!(spot.detail, "the answer is far too large");
+        let history = get_json(&url, None, HISTORY_MAX).await.unwrap();
+        assert_eq!(history["EUR"], 1);
+    }
 
     /// The price goes out straight, or through the Tor proxy, and never
     /// through a proxy the environment names.
@@ -1073,6 +1117,7 @@ mod tests {
                 codes.join(",")
             ),
             None,
+            SPOT_MAX,
         )
         .await
         .expect("CoinGecko unreachable");
@@ -1082,7 +1127,7 @@ mod tests {
         }
 
         // The seven shared ones, from mempool.space.
-        let mempool = get_json("https://mempool.space/api/v1/prices", None)
+        let mempool = get_json("https://mempool.space/api/v1/prices", None, SPOT_MAX)
             .await
             .expect("mempool.space unreachable");
         for currency in FiatCurrency::ALL {
