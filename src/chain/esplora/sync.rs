@@ -51,7 +51,7 @@ use super::page::PageTx;
 use super::{Client, Counts, PAGE, PARALLEL_REQUESTS};
 use crate::chain::proof::{
     Proof, above_the_tip, chain_to_checkpoint, chained, chains_to_read, chains_up_to,
-    check_confirmation, esplora_chains, height, recheck,
+    check_confirmation, esplora_chains, height, recheck, work_proves,
 };
 use crate::chain::{
     BEHIND, CHAIN_MOVED, FAR_BEHIND, Fault, Held, IMPOSSIBLE_TIP, Plan, Reading, Scan, ScriptFacts,
@@ -1222,7 +1222,8 @@ impl Meeting {
             // server no longer has is a block a reorganisation took off
             // its chain between the two requests: this attempt fails
             // as any other, and the next sync reads the chain again.
-            if !latest.contains_key(&local.height()) {
+            // Where work proves nothing, the header is not read at all.
+            if !latest.contains_key(&local.height()) && work_proves(network, local.height()) {
                 let Some(header) = block_header(client, remote).await? else {
                     return Err(Fault::other(CHAIN_MOVED));
                 };

@@ -1730,6 +1730,33 @@ mod servers {
         assert!(!refused.contains(crate::chain::UNWORKED_BLOCK), "{refused}");
     }
 
+    /// On signet, whose blocks prove no work, the block an Esplora server
+    /// names below its latest blocks is taken without reading its header:
+    /// that request would prove nothing.
+    #[tokio::test]
+    async fn an_esplora_block_replaced_where_work_proves_nothing_reads_no_header() {
+        let server = mempool(Network::Signet).await;
+        list(&server, Vec::new());
+        let theirs = FakeMempool::header_at_height(&server.state.lock().unwrap(), 1).block_hash();
+        let genesis = bdk_wallet::bitcoin::constants::genesis_block(Network::Signet.to_bitcoin());
+        let tip = CheckPoint::new(BlockId {
+            height: 0,
+            hash: genesis.block_hash(),
+        })
+        .extend([BlockId {
+            height: 1,
+            hash: BlockHash::from_byte_array([0x11; 32]),
+        }])
+        .unwrap();
+        let plan = Plan {
+            tip,
+            ..address_plan(Network::Signet, Held::default())
+        };
+        let synced = esplora_sync(&server, plan).await.unwrap();
+        assert_eq!(synced.update.chain.unwrap().get(1).unwrap().hash(), theirs);
+        assert_eq!(asked(&server, &format!("/block/{theirs}/header")), 0);
+    }
+
     /// The tests that count what proving block 702,861 costs, one at a
     /// time: what one proves, the session keeps for the others.
     static COINBASE_BLOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
