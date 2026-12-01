@@ -206,6 +206,28 @@ impl BackendConfig {
             public @ BackendConfig::Public { .. } => public,
         })
     }
+
+    /// [`Self::canonical`], and refused on a network where it reaches no
+    /// server: the automatic public servers through Tor exist only where
+    /// their operators publish onion addresses. What the settings store
+    /// and what a restore puts in place both come through here.
+    pub fn canonical_on(self, network: Network) -> CoreResult<Self> {
+        let config = self.canonical()?;
+        if matches!(
+            config,
+            BackendConfig::Public {
+                server: None,
+                tor: true
+            }
+        ) && public::onion_rotation(network).is_empty()
+        {
+            return Err(CoreError::InvalidInput {
+                kind: "backend",
+                detail: format!("no public server over Tor on {network}"),
+            });
+        }
+        Ok(config)
+    }
 }
 
 /// What a server whose genesis block is another network's is refused

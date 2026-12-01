@@ -406,7 +406,9 @@ fn plan_restore(
         .backends
         .iter()
         .flatten()
-        .filter_map(|(network, config)| Some((*network, config.clone().canonical().ok()?)))
+        .filter_map(|(network, config)| {
+            Some((*network, config.clone().canonical_on(*network).ok()?))
+        })
         .collect();
     let certs = restorable_certs(&vault.settings, &backends, payload);
     RestorePlan {

@@ -549,6 +549,50 @@ async fn a_restored_backend_is_stored_canonical_or_left_out() {
     );
 }
 
+/// The automatic public servers through Tor land where the settings
+/// screen could set them, on a network whose operators publish onion
+/// addresses, and nowhere else: a backup cannot store on regtest a
+/// backend every sync there would fail with.
+#[tokio::test]
+async fn a_restored_backend_through_tor_lands_only_where_onions_exist() {
+    let over_tor = BackendConfig::Public {
+        server: None,
+        tor: true,
+    };
+    let payload = BackupPayload {
+        version: BACKUP_VERSION,
+        created_at: 1_756_000_000,
+        wallets: Vec::new(),
+        backends: Some(
+            [
+                (Network::Signet, over_tor.clone()),
+                (Network::Regtest, over_tor.clone()),
+            ]
+            .into_iter()
+            .collect(),
+        ),
+        electrum_certs: None,
+        gap_limit: None,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
+    let choices = ImportChoices {
+        indexes: None,
+        apply_settings: true,
+    };
+    manager
+        .import_backup(&text, BACKUP_PASSWORD, &choices)
+        .await
+        .unwrap();
+    let settings = manager.settings().await;
+    assert_eq!(settings.backend_for(Network::Signet), over_tor);
+    assert_eq!(
+        settings.backend_for(Network::Regtest),
+        BackendConfig::default()
+    );
+}
+
 #[tokio::test]
 async fn backup_restores_wallets_in_a_fresh_vault() {
     let source_dir = tempfile::tempdir().unwrap();
