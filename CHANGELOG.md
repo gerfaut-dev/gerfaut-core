@@ -57,6 +57,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - A PSBT input whose final scriptSig or witness is present but empty reads as unsigned. It used to count as finalized, so the preview could call a transaction ready that no node would take.
 - A coinbase paid to a watched address counts as immature until it has 100 confirmations, as it already did in a descriptor wallet. Its amount used to count as confirmed from its first block.
 - An Electrum certificate that has expired, is not valid yet or names another host is reported for that reason. It used to read as a certificate nobody vouches for, which hid a server that presents a certificate signed for another host. The name the certificate carries reaches the app cleaned like any other word of a server: one short line, without control characters or bidirectional marks.
+- A first sync and a rescan now walk each keychain up to the last address the wallet revealed, then a gap limit further, or a gap limit past the last address paid if that is further. Every later sync already did this. Before, they stopped a gap limit past the last address paid. After a restore that reveals the addresses handed out on the other device, a payment to one of them, or just past them, only showed up at the next sync.
+- Over Electrum, syncing a watched address now fails when the server lists the transaction that paid a coin you spent, then refuses to give it. Before, the spend was read as a payment received for its change. If the transaction is not in the listed history and the server does not have it, only the fee stays unknown.
+- Over Electrum, a refusal in a batch of headers, merkle branches, coinbases or header chains is now recognized even when the server answers out of order. Each request is asked again on its own, and a confirmation the server will not prove stays unconfirmed. Before, the sync failed with "unexpected response".
 
 ### Security
 
