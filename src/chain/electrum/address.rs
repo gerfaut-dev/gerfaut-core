@@ -149,7 +149,16 @@ async fn state_in_rounds_of(
         .await?;
     let (round, cursor) = round_of(&history, None, per_round)?;
     let kept = Kept::up_to(KEEP_MAX);
-    let mut txs = read(&mut connection, &round, &ours, network, &kept, held).await?;
+    let mut txs = read(
+        &mut connection,
+        &round,
+        &ours,
+        network,
+        &kept,
+        held,
+        &listed_txids(&history),
+    )
+    .await?;
     let unproven = unproven(&round, held);
 
     // The time of a block a transaction kept from `held` has already.
@@ -251,7 +260,8 @@ async fn history_in_rounds_of(
     let history = history(&mut connection, &scripthash(&ours)).await?;
     let (round, cursor) = round_of(&history, Some(from), per_round)?;
     let kept = Kept::up_to(KEEP_MAX);
-    let mut txs = read(&mut connection, &round, &ours, network, &kept, &[]).await?;
+    let listed = listed_txids(&history);
+    let mut txs = read(&mut connection, &round, &ours, network, &kept, &[], &listed).await?;
     let unproven = unproven(&round, &[]);
     let heights: Vec<u32> = unproven.iter().map(|(_, height)| *height).collect();
     let headers = block_headers(&mut connection, heights).await?;
@@ -266,6 +276,11 @@ async fn history_in_rounds_of(
             .map(|header| u64::from(header.time));
     }
     Ok(HistoryRound { txs, cursor })
+}
+
+/// Every transaction a history names.
+fn listed_txids(history: &[Entry]) -> HashSet<Txid> {
+    history.iter().map(|entry| entry.tx_hash).collect()
 }
 
 /// The whole history of a script. A server that will not send one this
@@ -390,7 +405,8 @@ fn decode(hex: &str, expected: Txid) -> Result<Transaction, CallError> {
 /// The transactions of a round, as the wallet keeps them, each counted
 /// in `kept`. One of `held`, what the wallet holds, at the height the
 /// server lists it now, is kept as it is: a sync reads only what is new
-/// or moved, and the transactions its inputs spend.
+/// or moved, and the transactions its inputs spend. `listed` is every
+/// transaction of the history the server sent for the address.
 async fn read(
     connection: &mut Connection,
     round: &[Picked],
@@ -398,6 +414,7 @@ async fn read(
     network: Network,
     kept: &Kept,
     held: &[AddressTx],
+    listed: &HashSet<Txid>,
 ) -> Result<Vec<AddressTx>, Fault> {
     let held: HashMap<&str, &AddressTx> = held.iter().map(|tx| (tx.txid.as_str(), tx)).collect();
     // Outputs paying the address, from the transactions read so far:
@@ -458,7 +475,7 @@ async fn read(
                 }
             }
         }
-        fetch_outputs(connection, wanted, &mut prevouts).await?;
+        fetch_outputs(connection, wanted, listed, &mut prevouts).await?;
         for ((tx, (_, height)), (at, _)) in txs.iter().zip(&chunk).zip(picked) {
             let tx = to_address_tx(tx, *height, &prevouts, ours, network);
             kept.add(crate::chain::held_by(&tx))?;
@@ -495,9 +512,14 @@ async fn fetch_txs(connection: &mut Connection, txids: &[Txid]) -> Result<Vec<Tr
 /// The outputs `wanted` names, read off the transactions that created
 /// them, each dropped once its outputs are kept. One the server does
 /// not have is left unknown: the fee of its spender is then unknown too.
+/// But one of `listed`, the history the server sent for the address,
+/// fails the round as [`fetch_txs`] does: a coin the address spent was
+/// paid by a transaction of that history, and left unknown, the spend
+/// would read as a payment received of its change.
 async fn fetch_outputs(
     connection: &mut Connection,
     wanted: HashMap<Txid, Vec<u32>>,
+    listed: &HashSet<Txid>,
     prevouts: &mut HashMap<OutPoint, TxOut>,
 ) -> Result<(), Fault> {
     let wanted: Vec<(Txid, Vec<u32>)> = wanted.into_iter().collect();
@@ -512,7 +534,7 @@ async fn fetch_outputs(
                 let (txid, vouts) = &wanted[index];
                 let hex = match answer {
                     Ok(hex) => hex,
-                    Err(CallError::Refused { .. }) => return Ok(()),
+                    Err(CallError::Refused { .. }) if !listed.contains(txid) => return Ok(()),
                     Err(other) => return Err(other),
                 };
                 let tx = decode(&hex, *txid)?;
@@ -1389,14 +1411,23 @@ mod tests {
             Network::Signet,
             &unbound,
             &[],
+            &HashSet::new(),
         )
         .await
         .unwrap();
         let first = crate::chain::held_by(&all[0]);
         let tight = Kept::up_to(first);
-        let refused = read(&mut connection, &round, &ours, Network::Signet, &tight, &[])
-            .await
-            .unwrap_err();
+        let refused = read(
+            &mut connection,
+            &round,
+            &ours,
+            Network::Signet,
+            &tight,
+            &[],
+            &HashSet::new(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             refused.starts_with("the server sent more than"),
             "{refused}"
@@ -1572,6 +1603,47 @@ mod tests {
         .await
         .unwrap_err();
         assert!(moved.contains("changed since the last sync"), "{moved}");
+    }
+
+    /// The payment that funded a spend of the address, listed in its
+    /// history but out of the round: a server that will not send it
+    /// fails the reading, or the spend would read as its change received.
+    /// Served, the spend reads as what it is.
+    #[tokio::test]
+    async fn a_listed_payment_the_server_will_not_send_fails_the_round() {
+        let (parent, payment, spend) = story();
+        for serves_payment in [false, true] {
+            let server = FakeElectrum::start().await;
+            server.add_tx(&parent);
+            server.add_tx(&spend);
+            if serves_payment {
+                server.add_tx(&payment);
+            }
+            server.set_history(
+                OURS,
+                &[(payment.compute_txid(), 10), (spend.compute_txid(), 11)],
+            );
+            server.set_unspent(OURS, &[(spend.compute_txid(), 1, 11, 19_500)]);
+            let read = state_in_rounds_of(
+                &target(&server),
+                ADDRESS,
+                Network::Signet,
+                None,
+                1,
+                &[],
+                None,
+            )
+            .await;
+            if serves_payment {
+                let state = read.unwrap().unwrap();
+                assert_eq!(state.txs.len(), 1);
+                assert_eq!(state.txs[0].txid, spend.compute_txid().to_string());
+                assert_eq!(state.txs[0].net_sats, 19_500 - 50_000);
+            } else {
+                let refused = read.unwrap_err();
+                assert!(refused.contains("refused"), "{refused}");
+            }
+        }
     }
 
     /// A server that will not send a history this long says so, and the
