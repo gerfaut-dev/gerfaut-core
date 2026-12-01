@@ -298,6 +298,11 @@ pub(crate) const UNWORKED_TIP: &str = "the server's tip is a header no one mined
 pub(crate) const UNWORKED_BLOCK: &str =
     "the server replaces a block of the wallet with a header no one mined";
 
+/// What an attempt fails with when the server no longer has a block it
+/// named a request before: a reorganisation moved its chain in between.
+/// Not a refusal of the server; the next sync reads the chain again.
+pub(crate) const CHAIN_MOVED: &str = "the server's chain moved while it was read";
+
 /// The tip a server announced over Electrum, `height` and its `header`,
 /// checked as the sync of a descriptor wallet checks it: no higher than
 /// any chain of `network` can have reached ([`height_limit`]), and with

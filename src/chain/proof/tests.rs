@@ -1712,6 +1712,24 @@ mod servers {
         }
     }
 
+    /// A block an Esplora server named a request before and no longer
+    /// has, its header gone with a reorganisation between the two, fails
+    /// the attempt as a chain that moved: an honest server is not taken
+    /// for one that forges blocks.
+    #[tokio::test]
+    async fn an_esplora_block_gone_before_its_header_is_read_is_no_forgery() {
+        let server = mainnet_mempool(10).await;
+        server
+            .state
+            .lock()
+            .unwrap()
+            .height_hashes
+            .insert(1, "33".repeat(32));
+        let refused = refusal(esplora_sync(&server, with_a_block_1_of_its_own(None)).await);
+        assert!(refused.contains(crate::chain::CHAIN_MOVED), "{refused}");
+        assert!(!refused.contains(crate::chain::UNWORKED_BLOCK), "{refused}");
+    }
+
     /// The tests that count what proving block 702,861 costs, one at a
     /// time: what one proves, the session keeps for the others.
     static COINBASE_BLOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

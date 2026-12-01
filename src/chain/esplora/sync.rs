@@ -54,8 +54,8 @@ use crate::chain::proof::{
     check_confirmation, esplora_chains, height, recheck,
 };
 use crate::chain::{
-    BEHIND, FAR_BEHIND, Fault, Held, IMPOSSIBLE_TIP, Plan, Reading, Scan, ScriptFacts, Synced,
-    TIP_LAG_MAX, UNWORKED_BLOCK, follows_far_below, has_proof_of_work, height_limit,
+    BEHIND, CHAIN_MOVED, FAR_BEHIND, Fault, Held, IMPOSSIBLE_TIP, Plan, Reading, Scan, ScriptFacts,
+    Synced, TIP_LAG_MAX, UNWORKED_BLOCK, follows_far_below, has_proof_of_work, height_limit,
 };
 use crate::network::Network;
 /// Pages read of one script at most: 10,000 confirmed transactions. A
@@ -1218,12 +1218,15 @@ impl Meeting {
             }
             // Below the latest blocks, checked already, the block the
             // server names goes into the wallet's chain as it is: its
-            // header must carry the work of its height.
+            // header must carry the work of its height. A header the
+            // server no longer has is a block a reorganisation took off
+            // its chain between the two requests: this attempt fails
+            // as any other, and the next sync reads the chain again.
             if !latest.contains_key(&local.height()) {
-                let worked = block_header(client, remote)
-                    .await?
-                    .is_some_and(|header| has_proof_of_work(network, local.height(), &header));
-                if !worked {
+                let Some(header) = block_header(client, remote).await? else {
+                    return Err(Fault::other(CHAIN_MOVED));
+                };
+                if !has_proof_of_work(network, local.height(), &header) {
                     return Err(Fault::other(UNWORKED_BLOCK));
                 }
             }
