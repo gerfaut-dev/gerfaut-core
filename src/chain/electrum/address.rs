@@ -416,28 +416,35 @@ async fn read(
     held: &[AddressTx],
     listed: &HashSet<Txid>,
 ) -> Result<Vec<AddressTx>, Fault> {
-    let held: HashMap<&str, &AddressTx> = held.iter().map(|tx| (tx.txid.as_str(), tx)).collect();
-    // Outputs paying the address, from the transactions read so far:
-    // what a spend from it takes as input, no fetch needed.
+    // Outputs paying the address, from the transactions read so far and
+    // every one the wallet holds, in this round or an older one: what a
+    // spend from it takes as input, no fetch needed. A txid commits to
+    // its outputs, whatever height it is listed at now.
     let mut paid_to_us: HashMap<OutPoint, TxOut> = HashMap::new();
+    for tx in held {
+        let Ok(txid) = tx.txid.parse::<Txid>() else {
+            continue;
+        };
+        for (vout, output) in tx.outputs.iter().enumerate() {
+            if output.is_mine
+                && let Some(value) = output.value_sats
+            {
+                paid_to_us.insert(
+                    OutPoint::new(txid, vout as u32),
+                    TxOut {
+                        value: bdk_wallet::bitcoin::Amount::from_sat(value),
+                        script_pubkey: ours.clone(),
+                    },
+                );
+            }
+        }
+    }
+    let held: HashMap<&str, &AddressTx> = held.iter().map(|tx| (tx.txid.as_str(), tx)).collect();
     let mut read: Vec<Option<AddressTx>> = vec![None; round.len()];
     let mut fresh: Vec<(usize, Picked)> = Vec::new();
     for (at, (txid, height)) in round.iter().enumerate() {
         match held.get(txid.to_string().as_str()) {
             Some(tx) if tx.height == *height => {
-                for (vout, output) in tx.outputs.iter().enumerate() {
-                    if output.is_mine
-                        && let Some(value) = output.value_sats
-                    {
-                        paid_to_us.insert(
-                            OutPoint::new(*txid, vout as u32),
-                            TxOut {
-                                value: bdk_wallet::bitcoin::Amount::from_sat(value),
-                                script_pubkey: ours.clone(),
-                            },
-                        );
-                    }
-                }
                 kept.add(crate::chain::held_by(tx))?;
                 read[at] = Some((*tx).clone());
             }
@@ -1644,6 +1651,54 @@ mod tests {
                 assert!(refused.contains("refused"), "{refused}");
             }
         }
+
+        // Held by the wallet from an older round, the payment is not
+        // asked for: the spend reads as what it is on a server that will
+        // not send it.
+        let serving = FakeElectrum::start().await;
+        for tx in [&parent, &payment, &spend] {
+            serving.add_tx(tx);
+        }
+        serving.set_history(OURS, &[(payment.compute_txid(), 10)]);
+        let held = state_in_rounds_of(
+            &target(&serving),
+            ADDRESS,
+            Network::Signet,
+            None,
+            1,
+            &[],
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .txs;
+        let server = FakeElectrum::start().await;
+        server.add_tx(&parent);
+        server.add_tx(&spend);
+        server.set_history(
+            OURS,
+            &[(payment.compute_txid(), 10), (spend.compute_txid(), 11)],
+        );
+        server.set_unspent(OURS, &[(spend.compute_txid(), 1, 11, 19_500)]);
+        let state = state_in_rounds_of(
+            &target(&server),
+            ADDRESS,
+            Network::Signet,
+            None,
+            1,
+            &held,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let read = state
+            .txs
+            .iter()
+            .find(|tx| tx.txid == spend.compute_txid().to_string())
+            .expect("the spend is read");
+        assert_eq!(read.net_sats, 19_500 - 50_000);
     }
 
     /// A server that will not send a history this long says so, and the
