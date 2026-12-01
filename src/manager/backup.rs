@@ -19,8 +19,8 @@ use crate::wallet::meta::{MAX_GAP_LIMIT, MIN_GAP_LIMIT, WalletKind};
 
 use super::wallets::clean_name;
 use super::{
-    WalletManager, check_material, engine_for, ensure_engine, find_record, find_watched,
-    fresh_meta, record_with,
+    WalletManager, check_material, engine_for, ensure_engine, find_record, find_record_mut,
+    find_watched, fresh_meta, record_with,
 };
 
 impl WalletManager {
@@ -147,7 +147,9 @@ impl WalletManager {
     /// way [`Self::add_wallet`] creates them, keeping their names and
     /// labels, with the receive addresses the backup's device handed out
     /// revealed ([`reveal_handed_out`]); a wallet already watched is
-    /// skipped, never duplicated or overwritten. The settings the backup carries are applied only
+    /// skipped, never duplicated or overwritten, but its receive addresses
+    /// are brought up to those the backup handed out, never back. The
+    /// settings the backup carries are applied only
     /// when asked: backends replace the ones present for the same
     /// networks, the certificates accepted for the servers in service
     /// afterwards are added but never replaced (a fingerprint that
@@ -207,15 +209,27 @@ impl WalletManager {
             // the restore as it is.
             let asked_by_index = choices.indexes.is_some();
             let mut refused = Vec::new();
+            // Wallets of the vault the backup says went further: skipped,
+            // but brought up to the addresses handed out on the other side.
+            let mut caught_up: Vec<(String, u32)> = Vec::new();
             for (index, fate) in plan.wallets {
                 let wallet = &payload.wallets[index];
                 let name = wallet.name.trim();
+                let handed_out = furthest_handed_out(&payload, &chosen, wallet);
                 match fate {
-                    Fate::Watched => skipped += 1,
-                    Fate::Restored(mut engine) => {
-                        if let (Some(engine), Some(last)) =
-                            (engine.as_deref_mut(), wallet.last_receive_index)
+                    Fate::Watched => {
+                        skipped += 1;
+                        if let (Some(last), Some(record)) = (
+                            handed_out,
+                            find_watched(&state.payload, wallet.network, &wallet.kind),
+                        ) && matches!(record.meta.kind, WalletKind::Descriptors { .. })
+                            && !caught_up.iter().any(|(id, _)| *id == record.meta.id)
                         {
+                            caught_up.push((record.meta.id.clone(), last));
+                        }
+                    }
+                    Fate::Restored(mut engine) => {
+                        if let (Some(engine), Some(last)) = (engine.as_deref_mut(), handed_out) {
                             reveal_handed_out(engine, last);
                         }
                         let mut meta = fresh_meta(
@@ -240,12 +254,42 @@ impl WalletManager {
                 }
             }
 
+            // What revealing staged on the engines of the vault's wallets,
+            // stored with the rest below. Revealing only ever moves forward:
+            // a wallet that went further here keeps its own addresses.
+            let mut caught_up_sets = Vec::with_capacity(caught_up.len());
+            for (id, last) in caught_up {
+                match ensure_engine(&mut state, &id) {
+                    Ok(engine) => {
+                        reveal_handed_out(engine, last);
+                        if let Some(staged) = engine.take_staged() {
+                            caught_up_sets.push((id, staged));
+                        }
+                    }
+                    // A wallet whose engine no longer loads is skipped as
+                    // it always was: the restore of the others goes on.
+                    Err(error) => log::warn!(
+                        "a watched wallet could not take the addresses its backup handed out: {error}"
+                    ),
+                }
+            }
+            let caught_up_ids: Vec<String> =
+                caught_up_sets.iter().map(|(id, _)| id.clone()).collect();
+
             // The vault changes as a whole or not at all, and the engines
             // are kept only once it has: a save that fails must not leave
             // wallets on screen that the disk never received.
             let mut added = Vec::with_capacity(pending.len());
             let mut engines = Vec::new();
-            state.commit(|next| {
+            let saved = state.commit(|next| {
+                for (id, staged) in caught_up_sets {
+                    use bdk_wallet::chain::Merge;
+                    let record = find_record_mut(next, &id)?;
+                    match &mut record.changeset {
+                        Some(aggregate) => aggregate.merge(staged),
+                        None => record.changeset = Some(staged),
+                    }
+                }
                 if settings_applied {
                     let settings = &mut next.settings;
                     settings.backends.extend(plan.backends);
@@ -261,7 +305,15 @@ impl WalletManager {
                     next.wallets.push(record);
                 }
                 Ok(())
-            })?;
+            });
+            if let Err(error) = saved {
+                // Their engines revealed what the disk never received:
+                // dropped, they load again from what it holds.
+                for id in &caught_up_ids {
+                    state.engines.remove(id);
+                }
+                return Err(error);
+            }
             state.engines.extend(engines);
             Ok(ImportReport {
                 added,
@@ -531,6 +583,22 @@ fn last_receive_index(state: &mut super::ManagerState, id: &str) -> Option<u32> 
             None
         }
     }
+}
+
+/// The furthest receive index any chosen copy of `wallet` in the backup
+/// handed out: a backup may hold one wallet twice, and only one copy is
+/// restored.
+fn furthest_handed_out(
+    payload: &BackupPayload,
+    chosen: &BTreeSet<usize>,
+    wallet: &BackupWallet,
+) -> Option<u32> {
+    chosen
+        .iter()
+        .map(|&index| &payload.wallets[index])
+        .filter(|copy| copy.network == wallet.network && copy.kind == wallet.kind)
+        .filter_map(|copy| copy.last_receive_index)
+        .max()
 }
 
 /// Reveals the receive addresses of a restored wallet up to `last`, the

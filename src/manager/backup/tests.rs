@@ -232,6 +232,87 @@ async fn a_restored_wallet_keeps_the_addresses_handed_out_before() {
     );
 }
 
+/// The device that restores may watch the wallet already: it is skipped,
+/// and still brought up to the addresses the other device handed out,
+/// never back below its own. Of two copies of one wallet in a backup,
+/// the one that went further counts.
+#[tokio::test]
+async fn a_watched_wallet_catches_up_with_the_backup_and_never_goes_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let behind = manager
+        .add_wallet(
+            "Behind",
+            &parse_input(&format!("wpkh({TPUB}/0/*)")).unwrap(),
+            Network::Signet,
+        )
+        .await
+        .unwrap();
+    let ahead = manager
+        .add_wallet(
+            "Ahead",
+            &parse_input(&format!("wpkh({TPUB}/1/*)")).unwrap(),
+            Network::Signet,
+        )
+        .await
+        .unwrap();
+    manager.reveal_receive_address(&behind.id, 2).await.unwrap();
+    manager.reveal_receive_address(&ahead.id, 30).await.unwrap();
+
+    // The same wallets, as another device's backup of them holds them.
+    let mine = backup::open(
+        &backup::decode_source(
+            &manager
+                .export_backup(&BackupOptions::default(), BACKUP_PASSWORD)
+                .await
+                .unwrap()
+                .data,
+        )
+        .unwrap(),
+        BACKUP_PASSWORD,
+    )
+    .unwrap();
+    let copy = |at: usize, last: u32| BackupWallet {
+        last_receive_index: Some(last),
+        ..mine.wallets[at].clone()
+    };
+    let payload = BackupPayload {
+        wallets: vec![copy(0, 4), copy(0, 9), copy(1, 7)],
+        ..mine.clone()
+    };
+    let text = data_encoding::BASE64.encode(&backup::seal(&payload, BACKUP_PASSWORD).unwrap());
+    let report = manager
+        .import_backup(&text, BACKUP_PASSWORD, &ImportChoices::default())
+        .await
+        .unwrap();
+    assert!(report.added.is_empty());
+    assert_eq!(report.skipped, 3);
+
+    // As far as each wallet went, read back from a fresh open of the vault.
+    drop(manager);
+    let manager = crate::manager::tests::support::manager(dir.path()).await;
+    let bundle = manager
+        .export_backup(&BackupOptions::default(), BACKUP_PASSWORD)
+        .await
+        .unwrap();
+    let went: Vec<(String, Option<u32>)> = backup::open(
+        &backup::decode_source(&bundle.data).unwrap(),
+        BACKUP_PASSWORD,
+    )
+    .unwrap()
+    .wallets
+    .into_iter()
+    .map(|w| (w.name, w.last_receive_index))
+    .collect();
+    assert_eq!(
+        went,
+        vec![
+            ("Behind".to_owned(), Some(9)),
+            ("Ahead".to_owned(), Some(30))
+        ]
+    );
+}
+
 /// A backup that says nothing of the addresses handed out, as one
 /// written before the field, restores the wallet from its first
 /// address; one that claims an index past any real use reveals no

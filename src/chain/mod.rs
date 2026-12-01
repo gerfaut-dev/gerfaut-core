@@ -135,15 +135,20 @@ impl BackendConfig {
     /// Whether what this server is asked, and what it answers, travels
     /// unencrypted: an Electrum server over `tcp://` or an Esplora over
     /// `http://`. Not a `.onion`, which Tor carries encrypted whatever
-    /// the scheme, and never a public server, which all speak TLS.
+    /// the scheme, and never a public server, which all speak TLS. Read
+    /// on the address as a sync reads it ([`Self::canonical`]): an older
+    /// spelling, `host:50001:t` or `electrum://`, is plain TCP all the
+    /// same. An address that cannot be read reaches no server at all.
     pub fn is_cleartext(&self) -> bool {
-        let (url, plain) = match self {
+        let Ok(canonical) = self.clone().canonical() else {
+            return false;
+        };
+        let (url, plain) = match &canonical {
             BackendConfig::Public { .. } => return false,
             BackendConfig::CustomEsplora { url, .. } => (url, "http://"),
             BackendConfig::CustomElectrum { url, .. } => (url, "tcp://"),
         };
-        let scheme = url.trim_start().get(..plain.len());
-        scheme.is_some_and(|scheme| scheme.eq_ignore_ascii_case(plain)) && !is_onion(url)
+        url.starts_with(plain) && !is_onion(url)
     }
 
     /// The configuration with a custom address in the form the settings
@@ -1475,6 +1480,10 @@ mod tests {
         assert!(electrum("tcp://node.example:50001").is_cleartext());
         assert!(electrum("TCP://192.168.1.10:50001").is_cleartext());
         assert!(esplora("http://node.example/api").is_cleartext());
+        // Older spellings a vault may still hold are plain TCP too.
+        assert!(electrum("umbrel.local:50001:t").is_cleartext());
+        assert!(electrum(" tcp://node.example:50001 ").is_cleartext());
+        assert!(!electrum(&format!(" tcp://{ONION}.onion:50001")).is_cleartext());
         assert!(!electrum("ssl://node.example:50002").is_cleartext());
         assert!(!esplora("https://node.example/api").is_cleartext());
         assert!(!electrum(&format!("tcp://{ONION}.onion:50001")).is_cleartext());
