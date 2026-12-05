@@ -38,7 +38,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Over Esplora, a coin a transaction spends counts as the wallet's only once the transaction that paid it is in hand. When the history the server lists does not hold that transaction, it is asked for (`/tx/:txid/raw`), and a server that does not have it, or whose transaction pays something else, is refused as a false proof. A server that lists both asks for nothing more. A watched address does the same, and also reads the paying transaction when the server describes a coin the wallet holds as the address's in another way. A transaction read raw is cut off past 4 MiB, more than any transaction can weigh.
 - Walking a keychain counts an address as used only when a transaction listed for it pays it, or when the wallet already holds a transaction there. An address whose history holds only transactions that pay it nothing stays unused, and the walk stops at the gap past the last address paid. Over Electrum, the transactions of each batch walked are read before the next batch, each still asked for once.
 - `address_list` reveals nothing. When every revealed external address is used, it still lists the next one, without revealing it. Read beside `receive_addresses`, in either order, it no longer makes an address nobody was shown look `revealed`.
-
 - Adding a pair of descriptors whose receive descriptor has a wildcard and whose change descriptor has none is refused: every payment's change would go to one address. A vault or a backup that holds such a pair still loads.
 - Adding an address that is tied to no key is refused: a witness program of version 1 that is not 32 bytes long, of version 2 to 16, or a pay-to-anchor output. Anyone can spend what such an address holds. A vault or a backup that holds one still loads.
 - A wallet name is kept to 64 characters, cut after the last one kept, when a wallet is added or renamed and when a backup is previewed or restored. A vault keeps the names it holds.
@@ -53,9 +52,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - The first sync of a mainnet wallet asks for the proofs of its confirmations in batches. The coinbases that prove the height of recent blocks go 40 at a time, and the header chains of older blocks eight at a time. A wallet of 277 transactions synced in half the time behind a 0.5 s round trip, as through Tor: about 35 s instead of 70 s. Watched addresses ask the same way.
 - Electrum connections send each batch of requests at once, without waiting on the acknowledgement of the one before.
+- A first sync or a rescan reads the addresses a wallet has revealed in full batches, as a routine sync does, instead of short ones: fewer round trips after a restore that reveals many addresses.
 
 ### Fixed
 
+- Through the built-in Tor, a connection its caller gives up on, such as a cancelled backend test, no longer makes the next connection to the same onion wait again on the route that hung.
 - A price source that fails no longer takes the price away. The last quote stays for up to 6 hours, with the time it was given. The source is asked again after 1 minute, then 2, then 4, up to 30 minutes, and never before the `Retry-After` it sends, up to an hour. A quote less than 30 seconds old answers again, and asks that come together share one request, so the apps never send a burst. It used to answer an error at the first failed request.
 - A price chart no longer waits on a price request under way. The mempool.space chart ends on the last quote kept instead of sending a request of its own.
 - An Electrum server that answers in the clear on a port saved with TLS makes a sync fail with "the server answered without TLS. This port may not use TLS: use the server's TLS port, or turn TLS off if it has none". It used to fail with the TLS library's own words, "received corrupt message of type InvalidContentType".
