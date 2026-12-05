@@ -218,6 +218,20 @@ impl PriceKeeper {
             })
     }
 
+    /// Whether the keeper has a quote of the pair, however old.
+    pub fn knows(&self, source: PriceSource, currency: FiatCurrency) -> bool {
+        self.quote(source, currency).is_some()
+    }
+
+    /// A quote kept from an earlier run, taken while the keeper has none
+    /// of its pair. It then stands in for the price like any other, for
+    /// as long as [`Self::latest`] lets it.
+    pub fn restore(&mut self, quote: PriceQuote) {
+        if !self.knows(quote.source, quote.currency) {
+            self.quotes.push(quote);
+        }
+    }
+
     /// The source answered: its hold ends, the quote is kept.
     pub fn answered(&mut self, quote: PriceQuote) -> PriceReading {
         self.holds.retain(|(held, _)| *held != quote.source);
@@ -309,6 +323,25 @@ impl PriceKeeper {
         self.hold_at(source, now)
             .filter(|hold| hold.asked_by_source && now < hold.next_try)
             .map(|hold| hold.next_try)
+    }
+}
+
+/// How much newer than the stored quote an answer must be to take its
+/// place in the vault. The vault is written whole: a quote a minute
+/// would rewrite it sixty times an hour, for a restart that needs a
+/// price, not the latest one.
+pub(crate) const STORE_EVERY_SECS: u64 = 15 * 60;
+
+/// Whether `quote`, just answered, goes in the place of the one the
+/// vault keeps: always for a pair the vault has no quote of, otherwise
+/// every [`STORE_EVERY_SECS`], or at once when the stored one is dated
+/// after it, the clock having gone back since.
+pub(crate) fn worth_storing(stored: Option<&PriceQuote>, quote: &PriceQuote) -> bool {
+    match stored {
+        Some(stored) if stored.source == quote.source && stored.currency == quote.currency => {
+            quote.at < stored.at || quote.at - stored.at >= STORE_EVERY_SECS
+        }
+        _ => true,
     }
 }
 
@@ -604,6 +637,57 @@ mod tests {
         keeper.failed(CG, EUR, &failure(TroubleKind::RateLimited, Some(600)), T0);
         keeper.note_wait(CG, &failure(TroubleKind::RateLimited, None), T0 + 10);
         assert_eq!(keeper.source_wait(CG, T0 + 10), Some(T0 + 600));
+    }
+
+    /// The vault takes an answer every quarter of an hour, at once for a
+    /// pair it has no quote of, and at once when its own is dated after
+    /// the answer, the clock having gone back.
+    #[test]
+    fn the_vault_takes_a_quote_every_quarter_of_an_hour() {
+        let stored = quote(T0);
+        assert!(worth_storing(None, &quote(T0)));
+        assert!(!worth_storing(Some(&stored), &quote(T0)));
+        assert!(!worth_storing(
+            Some(&stored),
+            &quote(T0 + STORE_EVERY_SECS - 1)
+        ));
+        assert!(worth_storing(Some(&stored), &quote(T0 + STORE_EVERY_SECS)));
+        assert!(worth_storing(Some(&stored), &quote(T0 - 1)));
+        let dollars = PriceQuote {
+            currency: FiatCurrency::Usd,
+            ..quote(T0 + 1)
+        };
+        assert!(worth_storing(Some(&stored), &dollars), "another pair");
+    }
+
+    /// A quote from an earlier run stands in like any other, under the
+    /// same six hours, and never over a quote of this run.
+    #[test]
+    fn a_restored_quote_stands_in_until_this_run_has_one() {
+        let mut keeper = PriceKeeper::default();
+        keeper.restore(quote(T0));
+        let kept = keeper.failed(CG, EUR, &failure(TroubleKind::Unreachable, None), T0 + 3600);
+        assert!(
+            matches!(&kept, PriceReading::Kept { quote, trouble } if quote.at == T0 && !trouble.lasting),
+            "{kept:?}"
+        );
+
+        keeper.answered(quote(T0 + 7200));
+        keeper.restore(quote(T0));
+        assert_eq!(keeper.latest(CG, EUR, T0 + 7200), Some(quote(T0 + 7200)));
+
+        let mut stale = PriceKeeper::default();
+        stale.restore(quote(T0));
+        let missing = stale.failed(
+            CG,
+            EUR,
+            &failure(TroubleKind::Unreachable, None),
+            T0 + KEEP_SECS + 1,
+        );
+        assert!(
+            matches!(missing, PriceReading::Missing { .. }),
+            "{missing:?}"
+        );
     }
 
     fn reading_trouble(reading: &PriceReading) -> &PriceTrouble {
