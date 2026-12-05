@@ -14,9 +14,11 @@ use crate::chain::tor::{TorMode, TorSettings, socks};
 use crate::error::CoreError;
 use crate::manager::tests::support::{closed_port, manager};
 use crate::network::Network;
+use crate::now_secs;
 use crate::prefs::PreferencesChange;
 use crate::price::{
-    FiatCurrency, PriceRange, PriceReading, PriceSource, PriceTrouble, TroubleKind,
+    FiatCurrency, KEEP_SECS, PriceQuote, PriceRange, PriceReading, PriceSource, PriceTrouble,
+    TroubleKind,
 };
 
 const ONION: &str = "tcp://gerfautexample000000000000000000000000000000000000000.onion:50001";
@@ -434,10 +436,7 @@ async fn a_closed_port_is_unreachable() {
     let dir = tempfile::tempdir().unwrap();
     let manager = manager(dir.path()).await;
     price_by(&manager, PriceSource::Coingecko, FiatCurrency::Eur).await;
-    let closed = format!("http://{}/api/v3", closed_port().await);
-    manager
-        .prices
-        .point(|endpoints| endpoints.coingecko = closed);
+    cut_off(&manager).await;
     assert!(unreached(&manager.fetch_price().await.unwrap()));
 }
 
@@ -456,4 +455,104 @@ async fn asks_that_come_together_share_one_request() {
     assert_eq!(a.unwrap(), b.unwrap());
     assert!(matches!(c.unwrap(), PriceReading::Fresh { .. }));
     assert_eq!(source.requests(), 1);
+}
+
+// --- the price across a restart ----------------------------------------
+
+/// Points the price at a port nothing listens on: no network.
+async fn cut_off(manager: &crate::WalletManager) {
+    let closed = format!("http://{}/api/v3", closed_port().await);
+    manager
+        .prices
+        .point(|endpoints| endpoints.coingecko = closed);
+}
+
+/// What the vault keeps of the price.
+async fn stored_price(manager: &crate::WalletManager) -> Option<PriceQuote> {
+    manager.state.lock().await.payload.price.clone()
+}
+
+/// Puts `quote` in the vault as the last price, as an earlier run
+/// would have.
+async fn store_price(manager: &crate::WalletManager, quote: PriceQuote) {
+    manager
+        .state
+        .lock()
+        .await
+        .commit(|payload| {
+            payload.price = Some(quote);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// The user's case: a price had, the app closed, then opened again an
+/// hour later without network. The last price is on screen at once,
+/// with its time, and the failure is quiet.
+#[tokio::test]
+async fn a_restart_without_network_shows_the_last_price() {
+    let source = fake_source(vec![EUR_PRICE]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = priced_by(dir.path(), &source).await;
+    let PriceReading::Fresh { quote: answered } = manager.fetch_price().await.unwrap() else {
+        panic!("no price");
+    };
+    assert_eq!(stored_price(&manager).await.as_ref(), Some(&answered));
+    let had = PriceQuote {
+        at: answered.at - 3600,
+        ..answered
+    };
+    store_price(&manager, had.clone()).await;
+    drop(manager);
+
+    let reopened = crate::manager::tests::support::manager(dir.path()).await;
+    cut_off(&reopened).await;
+    let reading = reopened.fetch_price().await.unwrap();
+    let PriceReading::Kept { quote, trouble } = &reading else {
+        panic!("{reading:?}");
+    };
+    assert_eq!(quote, &had, "rate, currency, source and time");
+    assert_eq!(trouble.kind, TroubleKind::Unreachable);
+    assert!(!trouble.lasting, "one failure is not said");
+}
+
+/// A stored price older than the six hours any kept price has is not
+/// shown after a restart: no fiat beats a fiat that misleads.
+#[tokio::test]
+async fn a_stored_price_past_six_hours_is_not_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    price_by(&manager, PriceSource::Coingecko, FiatCurrency::Eur).await;
+    let old = PriceQuote {
+        rate: 84_000.5,
+        currency: FiatCurrency::Eur,
+        source: PriceSource::Coingecko,
+        at: now_secs() - KEEP_SECS - 60,
+    };
+    store_price(&manager, old).await;
+    drop(manager);
+
+    let reopened = crate::manager::tests::support::manager(dir.path()).await;
+    cut_off(&reopened).await;
+    let reading = reopened.fetch_price().await.unwrap();
+    assert!(
+        matches!(reading, PriceReading::Missing { .. }),
+        "{reading:?}"
+    );
+}
+
+/// A vault that cannot be written costs the next restart its price,
+/// never the price on screen now.
+#[tokio::test]
+async fn a_vault_that_refuses_the_price_still_shows_it() {
+    let source = fake_source(vec![EUR_PRICE]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let manager = priced_by(dir.path(), &source).await;
+    manager.state.lock().await.vault.fail_saves(true);
+    let reading = manager.fetch_price().await.unwrap();
+    assert!(
+        matches!(&reading, PriceReading::Fresh { quote } if quote.rate == 84_000.5),
+        "{reading:?}"
+    );
+    assert_eq!(stored_price(&manager).await, None);
 }

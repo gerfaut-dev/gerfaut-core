@@ -4,7 +4,8 @@
 use crate::error::{CoreError, CoreResult};
 use crate::now_secs;
 use crate::price::{
-    self, Endpoints, Failure, PriceHistory, PriceKeeper, PriceRange, PriceReading, TroubleKind,
+    self, Endpoints, Failure, PriceHistory, PriceKeeper, PriceQuote, PriceRange, PriceReading,
+    TroubleKind,
 };
 
 use super::WalletManager;
@@ -61,7 +62,8 @@ impl WalletManager {
     /// wait that doubles at each failure, or the one it named: the
     /// reading then says why, and keeps the last quote for a while
     /// ([`PriceReading::Kept`]). Calls that come together share one
-    /// request.
+    /// request. The vault keeps the last quote across restarts, so the
+    /// first ask after one that fails still has it to show.
     ///
     /// It takes the route the update check takes: through the Tor proxy
     /// a sync would resolve when [`Self::uses_tor`] says so; when that
@@ -87,6 +89,9 @@ impl WalletManager {
         let preferences = self.preferences().await;
         let (source, currency) = (preferences.price_source, preferences.fiat_currency);
         price::check_quote(source, currency)?;
+        if !self.prices.books().keeper.knows(source, currency) {
+            self.restore_price().await;
+        }
         let endpoints = {
             let books = self.prices.books();
             if let Some(reading) =
@@ -107,11 +112,47 @@ impl WalletManager {
             }),
             Err(other) => return Err(other),
         };
-        let mut books = self.prices.books();
-        Ok(match asked {
-            Ok(quote) => books.keeper.answered(quote),
-            Err(failure) => books.keeper.failed(source, currency, &failure, now_secs()),
-        })
+        match asked {
+            Ok(quote) => {
+                let reading = self.prices.books().keeper.answered(quote.clone());
+                self.store_price(quote).await;
+                Ok(reading)
+            }
+            Err(failure) => {
+                Ok(self
+                    .prices
+                    .books()
+                    .keeper
+                    .failed(source, currency, &failure, now_secs()))
+            }
+        }
+    }
+
+    /// Hands the keeper the quote the vault kept from an earlier run: a
+    /// restart without network still has a price to show, with its age,
+    /// while the source is asked. The keeper files it under its own
+    /// pair, so a quote of another pair shows nowhere else.
+    async fn restore_price(&self) {
+        let stored = self.state.lock().await.payload.price.clone();
+        if let Some(quote) = stored {
+            self.prices.books().keeper.restore(quote);
+        }
+    }
+
+    /// Keeps `quote` in the vault for the next run, when it is worth a
+    /// rewrite ([`price::worth_storing`]). A vault that cannot be
+    /// written costs the next restart its price, nothing more.
+    async fn store_price(&self, quote: PriceQuote) {
+        let mut state = self.state.lock().await;
+        if !price::worth_storing(state.payload.price.as_ref(), &quote) {
+            return;
+        }
+        if let Err(error) = state.commit(|payload| {
+            payload.price = Some(quote);
+            Ok(())
+        }) {
+            log::warn!("the last price could not be kept for the next run: {error}");
+        }
     }
 
     /// A BTC price series over `range`, by the same preferences and the

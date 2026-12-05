@@ -19,7 +19,7 @@ use crate::now_secs;
 
 mod keeper;
 
-pub(crate) use keeper::{Failure, PriceKeeper};
+pub(crate) use keeper::{Failure, PriceKeeper, worth_storing};
 pub use keeper::{
     KEEP_SECS, MAX_BACKOFF_SECS, MAX_RETRY_AFTER_SECS, PriceReading, PriceTrouble, TroubleKind,
     backoff_secs,
