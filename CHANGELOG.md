@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-06
+
 ### Added
 
 - `WalletIcon` has 25 more values, each a kind of signing device told by its shape: sticks, small screens, slates, keypads, phones, cards and self-built boards. A build that does not know one reads it as the plain wallet.
