@@ -347,8 +347,10 @@ pub struct PolicyBranch {
     /// Where each coin stands on this branch, in the order of the
     /// wallet's coins: the coin-by-coin reading `state` sums up, so
     /// that the nearest locked coin is `next` and the counts match.
-    /// Empty when the branch has no timelock, every coin then standing
-    /// where the branch does, when it needs a hash preimage, which no
+    /// Every branch with a timelock lists every coin, one held by
+    /// absolute locks alone included, each coin then where the branch
+    /// stands: a screen reads any branch coin by coin. Empty when the
+    /// branch has no timelock, when it needs a hash preimage, which no
     /// coin has a say in, and when the wallet holds no coin.
     #[serde(default)]
     pub coins: Vec<CoinStanding>,
