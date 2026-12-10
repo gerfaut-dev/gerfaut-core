@@ -48,7 +48,7 @@ fn known_system(value: &str) -> bool {
                     .is_some_and(number)
         })
     };
-    if ["Linux", "macOS", "Windows", "Android", "iOS", "other"].contains(&value) {
+    if ["Linux", "macOS", "Windows", "Android", "other"].contains(&value) {
         return true;
     }
     if let Some(rest) = value.strip_prefix("Linux, ") {
@@ -82,7 +82,6 @@ fn the_system_template_takes_no_free_word() {
         "Windows 10.0 (build 26100)",
         "Android 16 (API 36)",
         "Android (API 36)",
-        "iOS",
     ] {
         assert!(known_system(known), "{known}");
     }
@@ -151,7 +150,7 @@ fn known_line(line: &str) -> bool {
                     .iter()
                     .any(|tag| pre.strip_prefix(tag).is_some_and(number));
             (version == "unknown" || (release_ok && pre_ok))
-                && words(platform, &["desktop)", "android)", "ios)"])
+                && words(platform, &["desktop)", "android)"])
         }),
         "Core" => value == env!("CARGO_PKG_VERSION"),
         "System" => known_system(value),
