@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Each `PolicyBranch` carries `coins`, where every coin of the wallet stands on that branch: `unlocked`, `waiting` while a relative lock's count has not started, or `locked` with the `Remaining` figures, each with its tone. The branch's `state` sums up the same reading, so its `next` is the nearest locked coin. The list is empty for a branch with no timelock, one that needs a hash preimage, and a wallet that holds no coin.
+
 ### Removed
 
 - The paths kept for an iOS build: `diagnostic` names the `desktop` or `android` app only, and Tor treats loopback as shared on Android alone.

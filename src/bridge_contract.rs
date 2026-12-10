@@ -83,9 +83,9 @@ use crate::wallet::meta::{
     CachedTotals, SyncFailureStamp, SyncStamp, WalletIcon, WalletKind, WalletMeta,
 };
 use crate::wallet::policy::{
-    AbsoluteLock, BranchRole, BranchState, BranchTone, Coin, Condition, LockState, PolicyBranch,
-    PolicyInput, PolicyKind, PolicySnapshot, RelativeLock, Remaining, TimeBasis, Timelock,
-    TimelockRef, address_snapshot, analyze,
+    AbsoluteLock, BranchRole, BranchState, BranchTone, Coin, CoinStanding, CoinState, Condition,
+    LockState, PolicyBranch, PolicyInput, PolicyKind, PolicySnapshot, RelativeLock, Remaining,
+    TimeBasis, Timelock, TimelockRef, address_snapshot, analyze,
 };
 use crate::wallet::snapshot::{
     AddressEntry, AddressList, AddressRow, BalanceSnapshot, Keychain, NewTx, SyncReport,
@@ -1872,6 +1872,33 @@ fn policy() -> Vec<Fixture> {
         .find(|branch| !branch.timelocks.is_empty())
         .expect("a branch with a lock")
         .clone();
+    let coin_states = vec![
+        ("unlocked", CoinState::Unlocked),
+        ("waiting", CoinState::Waiting),
+        ("locked", CoinState::Locked { until: blocks }),
+        ("locked_unknown", CoinState::Locked { until: unknown }),
+    ];
+    reaches_every("CoinState", &coin_states, 3, |state| match state {
+        CoinState::Unlocked => 0,
+        CoinState::Waiting => 1,
+        CoinState::Locked { .. } => 2,
+    });
+    let standing = |kind: fn(&CoinState) -> bool| -> CoinStanding {
+        with_timelock
+            .coins
+            .iter()
+            .find(|coin| kind(&coin.state))
+            .expect("a coin in that state")
+            .clone()
+    };
+    let standings = vec![
+        ("unlocked", standing(|state| *state == CoinState::Unlocked)),
+        ("waiting", standing(|state| *state == CoinState::Waiting)),
+        (
+            "locked",
+            standing(|state| matches!(state, CoinState::Locked { .. })),
+        ),
+    ];
 
     vec![
         variants(
@@ -1932,6 +1959,8 @@ fn policy() -> Vec<Fixture> {
             ],
         ),
         fixture("BranchState", branch_states),
+        fixture("CoinState", coin_states),
+        fixture("CoinStanding", standings),
         fixture(
             "PolicyBranch",
             vec![("primary", branch("b0")), ("recovery", with_timelock)],
