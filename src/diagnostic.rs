@@ -50,7 +50,6 @@ pub struct DiagnosticContext {
 fn platform() -> &'static str {
     match std::env::consts::OS {
         "android" => "android",
-        "ios" => "ios",
         _ => "desktop",
     }
 }
@@ -582,7 +581,7 @@ fn android_version() -> Option<String> {
     }
 }
 
-/// iOS, and any other system: its name alone.
+/// Any other system: no name.
 #[cfg(not(any(
     target_os = "linux",
     target_os = "android",
@@ -590,11 +589,7 @@ fn android_version() -> Option<String> {
     windows
 )))]
 fn system_line() -> String {
-    match std::env::consts::OS {
-        "ios" => "iOS",
-        _ => "other",
-    }
-    .to_owned()
+    "other".to_owned()
 }
 
 // --- the facade -----------------------------------------------------------

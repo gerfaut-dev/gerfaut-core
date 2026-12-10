@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Removed
+
+- The paths kept for an iOS build: `diagnostic` names the `desktop` or `android` app only, and Tor treats loopback as shared on Android alone.
+
 ## [0.1.1] - 2026-12-06
 
 ### Added

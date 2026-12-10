@@ -352,8 +352,7 @@ pub(crate) fn releases_site() -> std::borrow::Cow<'static, str> {
 pub enum ReleaseFeed {
     /// The desktop app, every system.
     Desktop,
-    /// The Android app. The iPhone app asks nothing: TestFlight and the
-    /// App Store bring its versions.
+    /// The Android app.
     Android,
 }
 
